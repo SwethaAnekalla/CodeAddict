@@ -1,0 +1,25 @@
+# Java / Maven
+backend/target/
+backend/.mvn/wrapper/maven-wrapper.jar
+
+# Node
+node_modules/
+frontend/dist/
+frontend/node_modules/
+
+# Environment (never commit real secrets)
+.env
+.env.*
+!.env.example
+
+# IDEs
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log
