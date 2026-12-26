@@ -17,29 +17,34 @@ problems, and the execution worker are out of scope for this phase.
 
 ## Prerequisites (Windows)
 
-- JDK 21 (Temurin) at `C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot`
+- JDK 21 installed, with `JAVA_HOME` pointing at its installation root (for
+  example, Temurin 21 on Windows: `C:\Program Files\Eclipse Adoptium\jdk-21.x.x-hotspot`)
 - Docker Desktop running, with the project MySQL container listening on
   `localhost:3307` (check with `docker ps` — the port mapping must show
   `127.0.0.1:3307->3306/tcp`). This project never connects to port 3306 or any
   remote database.
 - Node.js 20+ (LTS or newer) for the frontend.
 
-Every new terminal must start with:
+Every new terminal must point `JAVA_HOME` at your JDK 21 installation first
+(adjust the path to wherever JDK 21 lives on your machine):
 
 ```powershell
-$env:JAVA_HOME="C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot"
+$env:JAVA_HOME="C:\path\to\jdk-21"
 $env:Path="$env:JAVA_HOME\bin;$env:Path"
 ```
 
 ## Backend
 
-Spring Boot reads the database and admin-seed values strictly from environment
-variables (see `.env.example` for the names; never commit real secrets).
+Spring Boot does not load `.env` files automatically. Set the database and
+admin-seed values as environment variables in your PowerShell session before
+starting the backend (names listed in `.env.example`; never commit real
+secrets).
 `DB_URL` must point at the Docker MySQL on 3307 and name a database the
-credentials may create/modify, e.g. `codeaddict`. On first boot Flyway creates
-the `users` table (V1) and, if `ADMIN_EMAIL`/`ADMIN_PASSWORD` are valid, the
-seeder inserts one ADMIN account (Argon2id-hashed password; the raw value is
-never logged).
+credentials may create/modify, e.g. `codeaddict`. On first boot Flyway creates the `users` table (V1) and the one-row
+`admin_seed_lock` mutex table (V2); the seeder then takes `SELECT ... FOR UPDATE`
+on that row before deciding, so concurrent instances can never exceed the
+two-admin cap, and inserts one ADMIN account (Argon2id-hashed password; the
+raw value is never logged) if `ADMIN_EMAIL`/`ADMIN_PASSWORD` are valid.
 
 ```powershell
 cd backend

@@ -9,8 +9,15 @@ import com.codeaddict.user.domain.UserStatus;
 import com.codeaddict.user.persistence.UserRepository;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,9 +30,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * Runs the real application (Flyway V1 + ddl-auto=validate + seeder) against a
- * throwaway mysql:8.0 container. The Docker MySQL on localhost:3307 is never
- * touched.
+ * Runs the real application (Flyway V1/V2 + ddl-auto=validate + seeder)
+ * against a throwaway mysql:8.0 container. The Docker MySQL on localhost:3307
+ * is never touched.
  */
 @SpringBootTest(properties = {
         "admin.email=",
@@ -81,8 +88,8 @@ class AdminSeederTest {
 
     @Test
     void contextBootsAndSchemaValidates() {
-        // Reaching this point means Flyway V1 ran and Hibernate validated the entity
-        // against the migrated users table (ddl-auto=validate).
+        // Reaching this point means Flyway V1/V2 ran and Hibernate validated the
+        // entity against the migrated users table (ddl-auto=validate).
         assertThat(userRepository.count()).isZero();
     }
 
@@ -146,6 +153,75 @@ class AdminSeederTest {
 
         assertThat(outcome).isEqualTo(AdminSeedOutcome.SKIPPED_ADMIN_CAP_REACHED);
         assertThat(adminCount()).isEqualTo(2);
+    }
+
+    /**
+     * Race regression for the two-admin cap under concurrent seeders: with one
+     * admin already present, two threads call seed() at the same moment with
+     * different emails. Exactly one call must see SEEDED and the other
+     * SKIPPED_ADMIN_CAP_REACHED, leaving exactly two admins. Repeated 10 times
+     * so a lost race actually shows up. This test class is intentionally not
+     * transactional: every seed() call opens its own transaction, mirroring
+     * multiple application instances starting together.
+     */
+    @Test
+    void concurrentSeedCallsRespectAdminCap() throws Exception {
+        for (int iteration = 1; iteration <= 10; iteration++) {
+            userRepository.deleteAll();
+            persistAdmin(uniqueEmail("race.existing." + iteration));
+            assertThat(adminCount()).isEqualTo(1);
+
+            String emailA = uniqueEmail("race.a." + iteration);
+            String emailB = uniqueEmail("race.b." + iteration);
+
+            List<AdminSeedOutcome> outcomes = raceTwoSeeds(emailA, emailB);
+
+            assertThat(outcomes)
+                    .as("iteration %d outcomes", iteration)
+                    .containsExactlyInAnyOrder(
+                            AdminSeedOutcome.SEEDED, AdminSeedOutcome.SKIPPED_ADMIN_CAP_REACHED);
+            assertThat(adminCount())
+                    .as("iteration %d admin count", iteration)
+                    .isEqualTo(2);
+        }
+    }
+
+    /** Runs two seed() calls concurrently, released together by a latch. */
+    private List<AdminSeedOutcome> raceTwoSeeds(String emailA, String emailB) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        List<AdminSeedOutcome> outcomes = new CopyOnWriteArrayList<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        try {
+            for (String email : List.of(emailA, emailB)) {
+                pool.submit(() -> {
+                    ready.countDown();
+                    try {
+                        if (!start.await(10, TimeUnit.SECONDS)) {
+                            failure.compareAndSet(null, new IllegalStateException("start latch timed out"));
+                            return;
+                        }
+                        outcomes.add(seeder.seed(email, "Passw0rd123", "Racer"));
+                    } catch (Exception e) {
+                        failure.compareAndSet(null, e);
+                    }
+                });
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            pool.shutdown();
+            if (!pool.awaitTermination(60, TimeUnit.SECONDS)) {
+                pool.shutdownNow();
+                throw new IllegalStateException("seed tasks did not finish in time");
+            }
+            if (failure.get() != null) {
+                throw failure.get();
+            }
+            return outcomes;
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private static String uniqueEmail(String localPart) {
