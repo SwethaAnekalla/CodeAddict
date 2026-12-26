@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -40,16 +42,26 @@ final class SandboxRunner {
 
     private final Path sandboxRoot;
     private final CommandRunner commandRunner;
+    private final Clock clock;
 
     SandboxRunner(Path sandboxRoot) {
         this.sandboxRoot = sandboxRoot;
         this.commandRunner = DockerCli::run;
+        this.clock = Clock.systemUTC();
     }
 
     /** Package-visible constructor for tests that inject a fake CommandRunner. */
     SandboxRunner(Path sandboxRoot, CommandRunner commandRunner) {
         this.sandboxRoot = sandboxRoot;
         this.commandRunner = commandRunner;
+        this.clock = Clock.systemUTC();
+    }
+
+    /** Package-visible constructor for tests that inject both a fake runner and clock. */
+    SandboxRunner(Path sandboxRoot, CommandRunner commandRunner, Clock clock) {
+        this.sandboxRoot = sandboxRoot;
+        this.commandRunner = commandRunner;
+        this.clock = clock;
     }
 
     RunOutcome run(Sample sample) {
@@ -121,7 +133,9 @@ final class SandboxRunner {
      * @return true if the sample timed out, false if it finished in time
      */
     boolean awaitCompletion(String container, StringBuilder hostErrors) {
+        // Capture nanoTime and Instant at the same point so the two clocks are aligned.
         long deadlineNanos = System.nanoTime() + SAMPLE_TIME_LIMIT.toNanos();
+        Instant deadlineInstant = Instant.now(clock).plus(SAMPLE_TIME_LIMIT);
 
         while (true) {
             long remainingNanos = deadlineNanos - System.nanoTime();
@@ -134,23 +148,26 @@ final class SandboxRunner {
                     List.of("inspect", "-f", "{{.State.Status}}", container), inspectTimeout);
 
             if (status.exitCode() == 0 && "exited".equals(status.stdout())) {
-                return false; // container exited within the deadline
+                return false;
             }
-            // On error (including timeout) keep looping until the deadline
             sleepQuietly(50);
         }
 
-        // Deadline reached: final state check with its own independent short timeout.
-        return checkFinalState(container, deadlineNanos, hostErrors);
+        return checkFinalState(container, deadlineInstant, hostErrors);
     }
 
     /**
      * Reads the container's StartedAt and FinishedAt with a short independent
-     * timeout. If the container finished and FinishedAt is within the sample
-     * limit from StartedAt, it finished in time — return false (not timeout).
-     * Otherwise kill it and return true (timeout), appending any docker error.
+     * timeout. FinishedAt is compared against the wall-clock deadline Instant
+     * (not against the runtime duration): if FinishedAt is at or before the
+     * deadline the sample finished in time; if it is after the deadline, or
+     * equals Docker's zero date (0001-01-01T00:00:00Z — meaning the container
+     * never finished), or cannot be parsed, the sample is TIMEOUT.
      */
-    private boolean checkFinalState(String container, long deadlineNanos, StringBuilder hostErrors) {
+    private boolean checkFinalState(String container, Instant deadlineInstant, StringBuilder hostErrors) {
+        // Docker's sentinel value for "not finished yet"
+        final Instant DOCKER_ZERO = Instant.parse("0001-01-01T00:00:00Z");
+
         DockerCli.CmdResult state = commandRunner.run(
                 List.of("inspect", "-f",
                         "{{.State.Status}}|{{.State.StartedAt}}|{{.State.FinishedAt}}",
@@ -162,14 +179,13 @@ final class SandboxRunner {
             String status = parts[0].trim();
             if ("exited".equals(status) && parts.length >= 3) {
                 try {
-                    Instant started = Instant.parse(parts[1].trim());
                     Instant finished = Instant.parse(parts[2].trim());
-                    Duration actualRun = Duration.between(started, finished);
-                    if (!actualRun.isNegative() && actualRun.compareTo(SAMPLE_TIME_LIMIT) <= 0) {
-                        return false; // finished within the limit; a slow inspect misled the loop
+                    // Zero date means Docker has not recorded a real finish time.
+                    if (!finished.equals(DOCKER_ZERO) && !finished.isAfter(deadlineInstant)) {
+                        return false; // finished at or before the wall-clock deadline
                     }
                 } catch (Exception ignored) {
-                    // unparseable timestamps fall through to kill
+                    // unparseable FinishedAt falls through to kill
                 }
             }
         } else if (state.exitCode() != 0) {
@@ -178,7 +194,7 @@ final class SandboxRunner {
                     .append("): ").append(state.stderr()).append('\n');
         }
 
-        // Container is still running or state could not be confirmed: kill it.
+        // Container is still running, missed the deadline, or state unreadable: kill it.
         DockerCli.CmdResult kill = commandRunner.run(
                 List.of("kill", container), DOCKER_CLEANUP_TIMEOUT);
         if (kill.exitCode() != 0) {
