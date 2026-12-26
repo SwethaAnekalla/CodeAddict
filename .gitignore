@@ -1,5 +1,5 @@
 # Java / Maven
-backend/target/
+target/
 backend/.mvn/wrapper/maven-wrapper.jar
 
 # Node
