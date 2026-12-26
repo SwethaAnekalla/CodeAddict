@@ -86,13 +86,22 @@ final class DockerCli {
             truncated.set(true);
         } finally {
             if (timedOut || interrupted) {
-                closeQuietly(process);
+                // Destroy the OS process first so the pipe is broken from the
+                // OS side — this unblocks any pending read() in the reader threads
+                // on Windows. Closing the Java stream handles afterwards is belt-and-suspenders.
                 if (process != null) {
                     process.destroyForcibly();
                 }
+                closeQuietly(process);
+                // Now join with a short deadline; threads should wake quickly once
+                // the OS process is dead and the pipe is closed.
+                joinThenInterrupt(stdoutReader);
+                joinThenInterrupt(stderrReader);
+            } else {
+                // Normal exit: join readers to flush buffers before returning.
+                joinThenInterrupt(stdoutReader);
+                joinThenInterrupt(stderrReader);
             }
-            joinThenInterrupt(stdoutReader);
-            joinThenInterrupt(stderrReader);
         }
 
         int exitCode = timedOut || interrupted ? -1 : safeExitCode(process);
