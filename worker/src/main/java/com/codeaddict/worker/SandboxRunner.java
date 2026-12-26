@@ -10,12 +10,18 @@ import java.util.List;
 
 /**
  * Runs one sample at a time inside a fresh, throwaway python:3.12-slim
- * container with hard sandbox flags, enforces the time limit, captures a
- * capped log stream, and removes exactly its own container afterwards.
+ * container with hard sandbox flags, enforces the 5-second sample time limit,
+ * captures a capped log stream, and removes exactly its own container
+ * afterwards. Host-side docker failures are surfaced in the reported output
+ * instead of being hidden.
  */
 final class SandboxRunner {
 
-    private static final Duration TIME_LIMIT = Duration.ofSeconds(5);
+    private static final Duration SAMPLE_TIME_LIMIT = Duration.ofSeconds(5);
+    /** Image pulls can dwarf a sample run, so docker run gets its own budget. */
+    private static final Duration DOCKER_RUN_TIMEOUT = Duration.ofMinutes(10);
+    private static final Duration DOCKER_CMD_TIMEOUT = Duration.ofSeconds(60);
+    private static final Duration DOCKER_LOGS_TIMEOUT = Duration.ofSeconds(15);
     private static final long OUTPUT_CAP_BYTES = 64L * 1024;
     private static final String CONTAINER_PREFIX = "codeaddict-worker-";
     private static final String IMAGE = "python:3.12-slim";
@@ -34,32 +40,47 @@ final class SandboxRunner {
         boolean timedOut = false;
         Integer exitCode = null;
         boolean oomKilled = false;
+        StringBuilder hostErrors = new StringBuilder();
         DockerCli.LogsCapture logs = new DockerCli.LogsCapture("", false, 0);
 
         try {
             Files.createDirectories(codeDir);
             Files.writeString(codeDir.resolve("main.py"), sample.pythonCode(), StandardCharsets.UTF_8);
 
-            DockerCli.CmdResult started = DockerCli.run(dockerRunArgs(container, jobId, codeDir));
+            DockerCli.CmdResult started =
+                    DockerCli.run(dockerRunArgs(container, jobId, codeDir), DOCKER_RUN_TIMEOUT);
             if (started.exitCode() != 0) {
-                return failed(sample, "DOCKER_RUN_FAILED", "docker run failed (exit " + started.exitCode()
-                        + "): " + started.stderr(), elapsedMs(startedAt));
+                return failed(sample, "DOCKER_RUN_FAILED",
+                        "docker run failed (exit " + started.exitCode()
+                                + (started.timedOut() ? ", timed out" : "") + "): " + started.stderr(),
+                        elapsedMs(startedAt));
             }
 
-            timedOut = awaitCompletion(container);
+            timedOut = awaitCompletion(container, hostErrors);
 
-            exitCode = parseExitCode(container);
-            oomKilled = Boolean.parseBoolean(
-                    DockerCli.firstLine(DockerCli.run(List.of("inspect", "-f", "{{.State.OOMKilled}}", container)), "false"));
-            logs = DockerCli.streamLogs(container, OUTPUT_CAP_BYTES, Duration.ofSeconds(15));
+            DockerCli.CmdResult exitProbe = DockerCli.run(
+                    List.of("inspect", "-f", "{{.State.ExitCode}}", container), DOCKER_CMD_TIMEOUT);
+            exitCode = parseIntOr(exitProbe, hostErrors, -999);
+            oomKilled = Boolean.parseBoolean(DockerCli.firstLine(DockerCli.run(
+                    List.of("inspect", "-f", "{{.State.OOMKilled}}", container), DOCKER_CMD_TIMEOUT), "false"));
+
+            logs = DockerCli.streamLogs(container, OUTPUT_CAP_BYTES, DOCKER_LOGS_TIMEOUT);
         } catch (IOException e) {
-            return failed(sample, "HOST_ERROR", e.toString(), elapsedMs(startedAt));
+            hostErrors.append("host error: ").append(e).append('\n');
         } finally {
             // Always remove only this run's own container, even on failure paths.
-            DockerCli.run(List.of("rm", "-f", container));
+            DockerCli.CmdResult rm = DockerCli.run(List.of("rm", "-f", container), DOCKER_CMD_TIMEOUT);
+            if (rm.exitCode() != 0) {
+                hostErrors.append("docker rm failed (exit ").append(rm.exitCode())
+                        .append(rm.timedOut() ? ", timed out" : "")
+                        .append("): ").append(rm.stderr()).append('\n');
+            }
         }
 
         String result = classify(timedOut, oomKilled, exitCode);
+        String output = hostErrors.isEmpty()
+                ? logs.text()
+                : "HOST ERRORS:\n" + hostErrors + "---\n" + logs.text();
         return new RunOutcome(
                 sample.id(),
                 sample.title(),
@@ -67,15 +88,15 @@ final class SandboxRunner {
                 exitCode,
                 elapsedMs(startedAt),
                 oomKilled,
-                logs.truncated(),
+                logs.truncated() || hostErrors.length() > 0,
                 logs.totalBytes(),
-                logs.text()
+                output
         );
     }
 
     private List<String> dockerRunArgs(String container, String jobId, Path codeDir) {
         String mount = windowsFriendly(codeDir.toAbsolutePath()) + ":/code:ro";
-        List<String> args = new ArrayList<>(List.of(
+        return new ArrayList<>(List.of(
                 "run", "-d",
                 "--name", container,
                 "--user", "10001:10001",
@@ -96,31 +117,46 @@ final class SandboxRunner {
                 IMAGE,
                 "python", "/code/main.py"
         ));
-        return args;
     }
 
-    /** Polls the container until it exits or the time limit passes; returns true on timeout. */
-    private boolean awaitCompletion(String container) {
-        long deadline = System.nanoTime() + TIME_LIMIT.toNanos();
+    /** Polls the container until it exits or the sample time limit passes; true means timeout. */
+    private boolean awaitCompletion(String container, StringBuilder hostErrors) {
+        long deadline = System.nanoTime() + SAMPLE_TIME_LIMIT.toNanos();
+        String lastStatus = "";
         while (System.nanoTime() < deadline) {
             DockerCli.CmdResult status = DockerCli.run(
-                    List.of("inspect", "-f", "{{.State.Status}}", container));
-            if ("exited".equals(DockerCli.firstLine(status, "running"))) {
-                return false;
+                    List.of("inspect", "-f", "{{.State.Status}}", container), DOCKER_CMD_TIMEOUT);
+            if (status.exitCode() != 0) {
+                hostErrors.append("docker inspect(status) failed (exit ").append(status.exitCode())
+                        .append(status.timedOut() ? ", timed out" : "")
+                        .append("): ").append(status.stderr()).append('\n');
+            } else {
+                lastStatus = status.stdout();
+                if ("exited".equals(lastStatus)) {
+                    return false;
+                }
             }
             sleepQuietly(50);
         }
-        DockerCli.run(List.of("kill", container));
+        if ("exited".equals(lastStatus)) {
+            return false; // exited between the last poll and the deadline
+        }
+        DockerCli.CmdResult kill = DockerCli.run(List.of("kill", container), DOCKER_CMD_TIMEOUT);
+        if (kill.exitCode() != 0) {
+            hostErrors.append("docker kill failed (exit ").append(kill.exitCode())
+                    .append(kill.timedOut() ? ", timed out" : "")
+                    .append("): ").append(kill.stderr()).append('\n');
+        }
         return true;
     }
 
-    private Integer parseExitCode(String container) {
-        DockerCli.CmdResult code = DockerCli.run(
-                List.of("inspect", "-f", "{{.State.ExitCode}}", container));
+    private static Integer parseIntOr(DockerCli.CmdResult probe, StringBuilder hostErrors, int fallback) {
         try {
-            return Integer.parseInt(DockerCli.firstLine(code, "-999"));
+            return Integer.parseInt(probe.stdout());
         } catch (NumberFormatException e) {
-            return -999;
+            hostErrors.append("could not read exit code (probe exit ")
+                    .append(probe.exitCode()).append("): ").append(probe.stderr()).append('\n');
+            return fallback;
         }
     }
 

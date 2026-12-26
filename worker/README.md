@@ -15,13 +15,21 @@ invoking the local `docker` CLI through `ProcessBuilder`.
 - Only the per-run code folder (under `worker/target/sandbox/<job>/`) is
   mounted, read-only, at `/code`. The Docker socket is never mounted; port 3306
   is never used.
-- Time limit of 5 seconds: on expiry the runner issues `docker kill` on that
-  container only.
-- Output is streamed from `docker logs` (never buffered fully in memory) and
-  capped at 64 KB; the stream is drained past the cap so docker cannot block.
+- Time limit of 5 seconds applies to the sample only. Image pulls get their own
+  longer budget (`docker run` allows 10 minutes); inspect/kill/logs/rm commands
+  carry shorter, explicit timeouts.
+- Every docker CLI call drains stdout and stderr concurrently with two reader
+  threads under one thread-safe 64 KB shared budget, and keeps discarding bytes
+  past the cap so neither pipe can ever fill and block the child. On timeout or
+  interruption the child is destroyed, streams closed, and reader threads
+  joined/interrupted.
+- Output from `docker logs` is capped at 64 KB; container stderr (tracebacks)
+  is merged into the combined, capped text.
 - `--rm` is deliberately not used: the runner inspects the container's exit
   code and `OOMKilled` state, then removes exactly its own container in a
-  `finally` block, including on failure paths.
+  `finally` block, including on failure paths. Any docker command failure or
+  timeout is recorded and reported in that sample's output instead of being
+  hidden; a timed-out sample is still killed and its own container removed.
 
 ## Samples
 
