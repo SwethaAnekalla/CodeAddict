@@ -19,10 +19,13 @@ invoking the local `docker` CLI through `ProcessBuilder`.
   longer budget (`docker run` allows 10 minutes); inspect/kill/logs/rm commands
   carry shorter, explicit timeouts.
 - Every docker CLI call drains stdout and stderr concurrently with two reader
-  threads under one thread-safe 64 KB shared budget, and keeps discarding bytes
-  past the cap so neither pipe can ever fill and block the child. On timeout or
-  interruption the child is destroyed, streams closed, and reader threads
-  joined/interrupted.
+  threads under one thread-safe 64 KB shared pool: stdout may use the entire
+  pool, while stderr may only draw down to a 4 KB reserve held for stdout
+  until stdout reaches EOF. A stdout-only flood therefore keeps the full 64 KB,
+  and a stderr flood still leaves room for a late stdout marker or traceback
+  counterpart. Bytes past the pool are read and discarded so neither pipe can
+  ever fill and block the child. On timeout or interruption the child is
+  destroyed, streams closed, and reader threads joined/interrupted.
 - Output from `docker logs` is capped at 64 KB; container stderr (tracebacks)
   is merged into the combined, capped text.
 - `--rm` is deliberately not used: the runner inspects the container's exit

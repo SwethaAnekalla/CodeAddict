@@ -42,6 +42,32 @@ class WorkerCliDrainTest {
                 "draining must continue past the cap; drained=" + result.drainedBytes());
     }
 
+    @Test
+    @Timeout(value = 20, threadMode = ThreadMode.SEPARATE_THREAD)
+    void stdoutOnlyFloodKeepsNearlyFullCap() {
+        String classpath = System.getProperty("java.class.path");
+        String javaBin = ProcessHandle.current().info().command().orElse("java");
+        List<String> cmd = List.of(javaBin, "-cp", classpath,
+                "com.codeaddict.worker.testsupport.StdoutFloodMain");
+
+        DockerCli.CmdResult result = DockerCli.runCommand(cmd, Duration.ofSeconds(15), CAP_BYTES);
+
+        assertEquals(0, result.exitCode(), "stdout flood helper must exit 0; stderr tail: "
+                + tail(result.stderr()));
+        assertTrue(result.stdout().contains("STDOUT-LAST") || result.truncated(),
+                "flooded stdout is truncated, so the marker may legitimately be discarded; "
+                        + "kept bytes: " + result.stdout().getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+        assertTrue(result.truncated(), "the 2 MB stdout flood must be reported as truncated");
+        int kept = result.stdout().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        System.out.println("stdout-only flood kept bytes: " + kept
+                + " (cap " + CAP_BYTES + "), drained " + result.drainedBytes());
+        assertTrue(kept <= CAP_BYTES, "kept stdout must not exceed the cap; kept=" + kept);
+        assertTrue(kept >= CAP_BYTES - 1024,
+                "single-stream flood must keep nearly the whole cap, not a half split; kept=" + kept);
+        assertTrue(result.drainedBytes() >= CAP_BYTES,
+                "draining must continue past the cap; drained=" + result.drainedBytes());
+    }
+
     private static String tail(String text) {
         if (text == null || text.isBlank()) {
             return "<empty>";
@@ -56,7 +82,7 @@ class WorkerCliDrainTest {
         ProcessHandle.allProcesses()
                 .filter(p -> p.pid() != self)
                 .filter(p -> p.info().commandLine()
-                        .map(cmdLine -> cmdLine.contains("com.codeaddict.worker.testsupport.FloodMain"))
+                        .map(cmdLine -> cmdLine.contains("com.codeaddict.worker.testsupport."))
                         .orElse(false))
                 .forEach(p -> p.destroyForcibly());
     }
