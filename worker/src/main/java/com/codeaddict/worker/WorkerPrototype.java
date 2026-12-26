@@ -24,8 +24,12 @@ public final class WorkerPrototype {
             System.out.println("exit code  : " + outcome.exitCode());
             System.out.println("oom killed : " + outcome.oomKilled());
             System.out.println("elapsed    : " + outcome.elapsedMs() + " ms");
-            System.out.println("output     : " + outcome.outputBytes() + " bytes captured"
-                    + (outcome.outputTruncated() ? " (capped at " + (64) + " KB)" : ""));
+            System.out.println("output     : " + outcome.outputDrainedBytes() + " bytes drained"
+                    + ", " + outcome.outputRetainedBytes() + " bytes retained"
+                    + (outcome.outputTruncated() ? " (capped at 64 KB)" : ""));
+            if (!outcome.cleanupError().isBlank()) {
+                System.out.println("cleanup    : " + outcome.cleanupError().trim());
+            }
             System.out.println("--- output begin ---");
             System.out.println(outcome.output());
             System.out.println("--- output end ---");

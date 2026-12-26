@@ -29,12 +29,13 @@ import java.util.concurrent.atomic.AtomicLong;
 final class DockerCli {
 
     private static final String DOCKER = "docker";
+    static final long DEFAULT_CAP_BYTES = 64L * 1024;
 
     record CmdResult(int exitCode, String stdout, String stderr,
                      boolean timedOut, boolean truncated, long drainedBytes) {
     }
 
-    record LogsCapture(String text, boolean truncated, long totalBytes) {
+    record LogsCapture(String text, boolean truncated, long drainedBytes) {
     }
 
     private DockerCli() {
@@ -45,7 +46,7 @@ final class DockerCli {
     }
 
     static CmdResult run(List<String> args, Duration timeout) {
-        return runCommand(command(args), timeout, 64L * 1024);
+        return runCommand(command(args), timeout, DEFAULT_CAP_BYTES);
     }
 
     /**
@@ -132,14 +133,7 @@ final class DockerCli {
         return result.stdout().lines().findFirst().orElse(fallback);
     }
 
-    /**
-     * Reads the logs of one container. Container stdout arrives on the docker
-     * CLI stdout stream and container stderr on its stderr stream; both are
-     * drained concurrently under the shared pool, so the combined text stays
-     * within the cap while Python tracebacks (stderr) keep their reserve.
-     */
-    static LogsCapture streamLogs(String container, long capBytes, Duration maxWait) {
-        CmdResult result = runCommand(command(List.of("logs", container)), maxWait, capBytes);
+    static LogsCapture toLogsCapture(CmdResult result) {
         String combined = result.stdout() + result.stderr();
         boolean truncated = result.truncated() || result.timedOut();
         if (result.exitCode() != 0) {

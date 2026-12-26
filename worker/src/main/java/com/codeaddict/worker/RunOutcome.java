@@ -8,7 +8,9 @@ public record RunOutcome(
         long elapsedMs,
         boolean oomKilled,
         boolean outputTruncated,
-        long outputBytes,
-        String output
+        long outputDrainedBytes,
+        long outputRetainedBytes,
+        String output,
+        String cleanupError
 ) {
 }

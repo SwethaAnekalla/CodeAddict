@@ -30,9 +30,14 @@ invoking the local `docker` CLI through `ProcessBuilder`.
   is merged into the combined, capped text.
 - `--rm` is deliberately not used: the runner inspects the container's exit
   code and `OOMKilled` state, then removes exactly its own container in a
-  `finally` block, including on failure paths. Any docker command failure or
-  timeout is recorded and reported in that sample's output instead of being
-  hidden; a timed-out sample is still killed and its own container removed.
+  `finally` block, including on timeout, OOM, runtime-error, and `docker run`
+  failure paths. Cleanup targets the container ID returned by `docker run -d`
+  (falling back to the unique container name), retries with a short polling
+  window when the daemon creates a container late or removal does not take
+  effect immediately, and verifies via `docker inspect` that the container is
+  actually gone. Any cleanup failure is exposed in `RunOutcome.cleanupError()`
+  and reported in that sample's output without altering the execution result;
+  a timed-out sample is still killed and its own container removed.
 
 ## Samples
 
@@ -44,8 +49,9 @@ invoking the local `docker` CLI through `ProcessBuilder`.
 6. `runtime-error` — `1/0` traceback (expect FAILED, exit 1).
 7. `endless-print` — floods stdout (expect TIMEOUT; capped output, bounded json-file log).
 
-Each report line prints result kind, exit code, OOM flag, elapsed time, and the
-captured output so failure samples show the real underlying error.
+Each report line prints result kind, exit code, OOM flag, elapsed time, bytes
+drained from `docker logs` vs. bytes retained under the 64 KB cap, any cleanup
+error, and the retained output so failure samples show the real underlying error.
 
 ## Run it (Windows)
 

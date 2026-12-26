@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Runs one sample at a time inside a fresh, throwaway python:3.12-slim
@@ -36,7 +37,6 @@ final class SandboxRunner {
     /** Short, independent timeout for the final-state check at the deadline. */
     private static final Duration FINAL_STATE_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration DOCKER_LOGS_TIMEOUT = Duration.ofSeconds(15);
-    private static final long OUTPUT_CAP_BYTES = 64L * 1024;
     private static final String CONTAINER_PREFIX = "codeaddict-worker-";
     private static final String IMAGE = "python:3.12-slim";
 
@@ -67,13 +67,16 @@ final class SandboxRunner {
     RunOutcome run(Sample sample) {
         String jobId = sample.id() + "-" + System.currentTimeMillis();
         String container = CONTAINER_PREFIX + jobId;
+        String target = container;
         Path codeDir = sandboxRoot.resolve(jobId).resolve("code");
         long startedAt = System.nanoTime();
         boolean timedOut = false;
         Integer exitCode = null;
         boolean oomKilled = false;
         StringBuilder hostErrors = new StringBuilder();
+        StringBuilder cleanupErrors = new StringBuilder();
         DockerCli.LogsCapture logs = new DockerCli.LogsCapture("", false, 0);
+        String dockerRunFailure = null;
 
         try {
             Files.createDirectories(codeDir);
@@ -82,33 +85,43 @@ final class SandboxRunner {
             DockerCli.CmdResult started = commandRunner.run(
                     dockerRunArgs(container, jobId, codeDir), DOCKER_RUN_TIMEOUT);
             if (started.exitCode() != 0) {
-                return failed(sample, "DOCKER_RUN_FAILED",
-                        "docker run failed (exit " + started.exitCode()
-                                + (started.timedOut() ? ", timed out" : "") + "): " + started.stderr(),
-                        elapsedMs(startedAt));
+                dockerRunFailure = "docker run failed (exit " + started.exitCode()
+                        + (started.timedOut() ? ", timed out" : "") + "): " + started.stderr();
+            } else {
+                String createdId = DockerCli.firstLine(started, "");
+                if (!createdId.isBlank()) {
+                    target = createdId;
+                }
+
+                timedOut = awaitCompletion(target, hostErrors);
+
+                DockerCli.CmdResult exitProbe = commandRunner.run(
+                        List.of("inspect", "-f", "{{.State.ExitCode}}", target), DOCKER_CLEANUP_TIMEOUT);
+                exitCode = parseIntOr(exitProbe, hostErrors, -999);
+                oomKilled = Boolean.parseBoolean(DockerCli.firstLine(commandRunner.run(
+                        List.of("inspect", "-f", "{{.State.OOMKilled}}", target), DOCKER_CLEANUP_TIMEOUT), "false"));
+
+                logs = DockerCli.toLogsCapture(commandRunner.run(
+                        List.of("logs", target), DOCKER_LOGS_TIMEOUT));
             }
-
-            timedOut = awaitCompletion(container, hostErrors);
-
-            DockerCli.CmdResult exitProbe = commandRunner.run(
-                    List.of("inspect", "-f", "{{.State.ExitCode}}", container), DOCKER_CLEANUP_TIMEOUT);
-            exitCode = parseIntOr(exitProbe, hostErrors, -999);
-            oomKilled = Boolean.parseBoolean(DockerCli.firstLine(commandRunner.run(
-                    List.of("inspect", "-f", "{{.State.OOMKilled}}", container), DOCKER_CLEANUP_TIMEOUT), "false"));
-
-            logs = DockerCli.streamLogs(container, OUTPUT_CAP_BYTES, DOCKER_LOGS_TIMEOUT);
         } catch (IOException e) {
             hostErrors.append("host error: ").append(e).append('\n');
         } finally {
-            DockerCli.CmdResult rm = commandRunner.run(
-                    List.of("rm", "-f", container), DOCKER_CLEANUP_TIMEOUT);
-            if (rm.exitCode() != 0) {
-                hostErrors.append("docker rm failed (exit ").append(rm.exitCode())
-                        .append(rm.timedOut() ? ", timed out" : "")
-                        .append("): ").append(rm.stderr()).append('\n');
-            }
+            cleanupContainer(container, target, dockerRunFailure != null, cleanupErrors);
         }
 
+        String cleanupError = cleanupErrors.toString();
+        if (dockerRunFailure != null) {
+            String detail = cleanupError.isEmpty()
+                    ? dockerRunFailure
+                    : dockerRunFailure + "\nCLEANUP ERRORS:\n" + cleanupError;
+            return new RunOutcome(
+                    sample.id(), sample.title(), "DOCKER_RUN_FAILED", null,
+                    elapsedMs(startedAt), false, !cleanupError.isEmpty(),
+                    0, 0, detail, cleanupError);
+        }
+
+        hostErrors.append(cleanupError);
         String result = classify(timedOut, oomKilled, exitCode);
         String output = hostErrors.isEmpty()
                 ? logs.text()
@@ -116,7 +129,59 @@ final class SandboxRunner {
         return new RunOutcome(
                 sample.id(), sample.title(), result, exitCode,
                 elapsedMs(startedAt), oomKilled,
-                logs.truncated() || hostErrors.length() > 0, logs.totalBytes(), output);
+                logs.truncated() || hostErrors.length() > 0,
+                logs.drainedBytes(), logs.text().getBytes(StandardCharsets.UTF_8).length,
+                output, cleanupError);
+    }
+
+    private void cleanupContainer(String container, String target, boolean dockerRunFailed,
+                                  StringBuilder cleanupErrors) {
+        final int maxAttempts = dockerRunFailed ? 12 : 6;
+        String rmFailure = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                DockerCli.CmdResult rm = commandRunner.run(
+                        List.of("rm", "-f", target), DOCKER_CLEANUP_TIMEOUT);
+                if (rm.exitCode() != 0 && !isNoSuchContainer(rm.stderr())) {
+                    rmFailure = "docker rm failed (exit " + rm.exitCode()
+                            + (rm.timedOut() ? ", timed out" : "")
+                            + "): " + rm.stderr();
+                }
+                DockerCli.CmdResult check = commandRunner.run(
+                        List.of("inspect", "-f", "{{.Id}}", target), DOCKER_CLEANUP_TIMEOUT);
+                if (check.exitCode() != 0) {
+                    if (!dockerRunFailed || attempt == maxAttempts) {
+                        if (rmFailure != null) {
+                            appendCleanupError(cleanupErrors, rmFailure);
+                        }
+                        return;
+                    }
+                    sleepQuietly(250);
+                    continue;
+                }
+                if (attempt == maxAttempts) {
+                    if (rmFailure != null) {
+                        appendCleanupError(cleanupErrors, rmFailure);
+                    }
+                    appendCleanupError(cleanupErrors,
+                            "container " + container + " still exists after cleanup attempts");
+                    return;
+                }
+                sleepQuietly(250);
+            } catch (RuntimeException e) {
+                appendCleanupError(cleanupErrors, "docker cleanup failed: " + e);
+                return;
+            }
+        }
+    }
+
+    private static boolean isNoSuchContainer(String stderr) {
+        String lower = stderr.toLowerCase(Locale.ROOT);
+        return lower.contains("no such container") || lower.contains("no such object");
+    }
+
+    private static void appendCleanupError(StringBuilder cleanupErrors, String message) {
+        cleanupErrors.append(message.trim()).append('\n');
     }
 
     /**
@@ -251,10 +316,6 @@ final class SandboxRunner {
             return "OK";
         }
         return "FAILED";
-    }
-
-    private static RunOutcome failed(Sample sample, String result, String detail, long elapsedMs) {
-        return new RunOutcome(sample.id(), sample.title(), result, null, elapsedMs, false, false, 0, detail);
     }
 
     private static long elapsedMs(long startedAt) {
