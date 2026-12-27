@@ -69,6 +69,9 @@ public class User {
             columnDefinition = "SMALLINT UNSIGNED NOT NULL DEFAULT 0")
     private int failedLoginCount;
 
+    @Column(name = "failed_login_window_start", columnDefinition = "DATETIME(3)")
+    private LocalDateTime failedLoginWindowStart;
+
     @Column(name = "locked_until", columnDefinition = "DATETIME(3)")
     private LocalDateTime lockedUntil;
 
@@ -178,6 +181,14 @@ public class User {
 
     public void setFailedLoginCount(int failedLoginCount) {
         this.failedLoginCount = failedLoginCount;
+    }
+
+    public LocalDateTime getFailedLoginWindowStart() {
+        return failedLoginWindowStart;
+    }
+
+    public void setFailedLoginWindowStart(LocalDateTime failedLoginWindowStart) {
+        this.failedLoginWindowStart = failedLoginWindowStart;
     }
 
     public LocalDateTime getLockedUntil() {

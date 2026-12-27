@@ -2,6 +2,9 @@ package com.codeaddict.user.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.codeaddict.common.util.AccountKeys;
 import com.codeaddict.user.domain.User;
 import com.codeaddict.user.domain.UserRole;
@@ -20,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
@@ -37,7 +41,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(properties = {
         "admin.email=",
         "admin.password=",
-        "admin.name="
+        "admin.name=",
+        "jwt.secret=test-secret-key-at-least-32-chars-long",
+        "jwt.expiration-ms=3600000"
 })
 @Testcontainers
 class AdminSeederTest {
@@ -221,6 +227,31 @@ class AdminSeederTest {
             return outcomes;
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void seedLogsNeverContainEmailOrPassword() {
+        Logger logger = (Logger) LoggerFactory.getLogger(AdminSeeder.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            String email = uniqueEmail("log.privacy");
+            String password = "Passw0rd123";
+            assertThat(seeder.seed(email, password, "Admin")).isEqualTo(AdminSeedOutcome.SEEDED);
+            assertThat(seeder.seed(email, "Passw0rd456", "Admin")).isEqualTo(AdminSeedOutcome.SKIPPED_DUPLICATE);
+
+            assertThat(appender.list).isNotEmpty();
+            for (ILoggingEvent event : appender.list) {
+                assertThat(event.getFormattedMessage()).doesNotContain(email, password);
+                if (event.getArgumentArray() != null) {
+                    assertThat(event.getArgumentArray()).doesNotContain(email, password);
+                }
+            }
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
         }
     }
 
