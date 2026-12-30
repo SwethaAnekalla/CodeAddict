@@ -4,41 +4,87 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
- * Runs one sample at a time inside a fresh, throwaway python:3.12-slim
- * container with hard sandbox flags, enforces the 5-second sample time limit,
- * captures a capped log stream, and removes exactly its own container
- * afterwards. Host-side docker failures are surfaced in the reported output
- * instead of being hidden.
+ * Runs one sample at a time inside a fresh, throwaway container with hard
+ * sandbox flags, enforces the per-language time limit, captures a capped log
+ * stream, and removes exactly its own containers and per-job folder
+ * afterwards. Host-side docker failures are surfaced as SYSTEM_ERROR instead
+ * of being hidden.
+ *
+ * <p>Java samples run in two containers: a compile container
+ * (eclipse-temurin:21-jdk, javac, 10 s limit) that is the only phase with a
+ * writable bind mount (the per-job folder), and a run container that sees the
+ * compiled classes read-only and launches {@code java -XX:+UseSerialGC} with a
+ * heap below the 256 MB container limit. Python samples keep the single
+ * read-only-mount container they always had.
  *
  * <p>Deadline discipline: every inspect call is given only the time remaining
- * before the sample deadline (not the full DOCKER_CMD_TIMEOUT), so a slow
+ * before the phase deadline (not the full DOCKER_CMD_TIMEOUT), so a slow
  * daemon cannot push the total runtime past that limit. At the deadline the
  * runner does one final state check with a short independent timeout using the
  * container's StartedAt / FinishedAt to decide whether the sample actually
  * finished in time. Only if it did not (or the state cannot be read) is
- * docker kill issued and TIMEOUT reported.
+ * docker kill issued and TIME_LIMIT reported.
+ *
+ * <p>Result codes: OK, COMPILE_ERROR, RUNTIME_ERROR (exception class
+ * reported), TIME_LIMIT, MEMORY_LIMIT (container OOM kill, or a JVM-reported
+ * OutOfMemoryError on a non-zero exit), OUTPUT_LIMIT (output past the 64 KB
+ * cap on a normally exiting program), SYSTEM_ERROR (docker/compiler
+ * infrastructure failure).
  */
 final class SandboxRunner {
 
-    private static final Duration SAMPLE_TIME_LIMIT = Duration.ofSeconds(5);
-    /** Image pulls can dwarf a sample run; docker run gets its own budget. */
-    private static final Duration DOCKER_RUN_TIMEOUT = Duration.ofMinutes(10);
-    /** Independent budget for cleanup and final-state commands. */
+    static final Duration PYTHON_TIME_LIMIT = Duration.ofSeconds(5);
+    static final Duration JAVA_COMPILE_LIMIT = Duration.ofSeconds(10);
+    static final Duration JAVA_RUN_LIMIT_DEFAULT = Duration.ofSeconds(2);
+    static final String JAVA_IMAGE = "eclipse-temurin:21-jdk";
+    static final String PYTHON_IMAGE = "python:3.12-slim";
+    static final String JAVA_HEAP_FLAG = "-Xmx192m";
+    static final long CONTAINER_MEMORY_MB = 256;
+
+    static final String OK = "OK";
+    static final String COMPILE_ERROR = "COMPILE_ERROR";
+    static final String RUNTIME_ERROR = "RUNTIME_ERROR";
+    static final String TIME_LIMIT = "TIME_LIMIT";
+    static final String MEMORY_LIMIT = "MEMORY_LIMIT";
+    static final String OUTPUT_LIMIT = "OUTPUT_LIMIT";
+    static final String SYSTEM_ERROR = "SYSTEM_ERROR";
+
+    private static final int COMPILER_OUTPUT_MAX_CHARS = 2_000;
+
+    /**
+     * Matches the JVM's own report line, e.g.
+     * {@code Exception in thread "main" java.lang.OutOfMemoryError: Java heap space}.
+     * Deliberately line-anchored and paired with a non-zero exit code so a
+     * program that merely prints the text (and exits normally) is not
+     * classified as MEMORY_LIMIT.
+     */
+    private static final Pattern JVM_OOM_PATTERN =
+            Pattern.compile("(?m)^Exception in thread .*java\\.lang\\.OutOfMemoryError");
+
+    /** Captures the exception class from an uncaught-exception report line. */
+    private static final Pattern JVM_EXCEPTION_CLASS_PATTERN =
+            Pattern.compile("(?m)^Exception in thread \"[^\"]*\" ([A-Za-z0-9_.$]+(?:Exception|Error))");
+
+    /** Duration for inspect/kill/rm commands; independent of phase deadlines. */
     private static final Duration DOCKER_CLEANUP_TIMEOUT = Duration.ofSeconds(60);
     /** Short, independent timeout for the final-state check at the deadline. */
     private static final Duration FINAL_STATE_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration DOCKER_LOGS_TIMEOUT = Duration.ofSeconds(15);
+    /** Image pulls can dwarf a sample run; docker run gets its own budget. */
+    private static final Duration DOCKER_RUN_TIMEOUT = Duration.ofMinutes(10);
     private static final String CONTAINER_PREFIX = "codeaddict-worker-";
-    private static final String IMAGE = "python:3.12-slim";
 
     private final Path sandboxRoot;
     private final CommandRunner commandRunner;
@@ -64,74 +110,412 @@ final class SandboxRunner {
         this.clock = clock;
     }
 
+    /** Java run limit: 2 s by default, configurable for this JVM only. */
+    static Duration javaRunTimeLimit() {
+        long ms = parsePositive(System.getProperty("codeaddict.java.timelimit.ms"));
+        if (ms <= 0) {
+            ms = parsePositive(System.getenv("CODEADDICT_JAVA_TIME_LIMIT_MS"));
+        }
+        return ms > 0 ? Duration.ofMillis(ms) : JAVA_RUN_LIMIT_DEFAULT;
+    }
+
+    private static long parsePositive(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
     RunOutcome run(Sample sample) {
         String jobId = sample.id() + "-" + System.currentTimeMillis();
-        String container = CONTAINER_PREFIX + jobId;
-        String target = container;
-        Path codeDir = sandboxRoot.resolve(jobId).resolve("code");
+        Path jobDir = sandboxRoot.resolve(jobId);
+        Path codeDir = jobDir.resolve("code");
+        Path classesDir = jobDir.resolve("classes");
+        boolean java = sample.language() == Language.JAVA;
+
+        String runContainerName = java
+                ? CONTAINER_PREFIX + jobId + "-run"
+                : CONTAINER_PREFIX + jobId;
+        String compileContainerName = CONTAINER_PREFIX + jobId + "-compile";
+
         long startedAt = System.nanoTime();
-        boolean timedOut = false;
-        Integer exitCode = null;
-        boolean oomKilled = false;
+        long compileMs = 0;
+        long runMs = 0;
         StringBuilder hostErrors = new StringBuilder();
         StringBuilder cleanupErrors = new StringBuilder();
-        DockerCli.LogsCapture logs = new DockerCli.LogsCapture("", false, 0);
-        String dockerRunFailure = null;
+
+        // Filled by the phases; the first non-null terminal marker wins.
+        String systemError = null;
+        String compileErrorText = null;
+        PhaseOutcome runPhaseOutcome = null;
+
+        String compileTarget = compileContainerName;
+        String runTarget = runContainerName;
+        boolean compileRunFailed = false;
+        boolean runRunFailed = false;
 
         try {
             Files.createDirectories(codeDir);
-            Files.writeString(codeDir.resolve("main.py"), sample.pythonCode(), StandardCharsets.UTF_8);
+            String sourceFile = java ? "Main.java" : "main.py";
+            Files.writeString(codeDir.resolve(sourceFile), sample.sourceCode(), StandardCharsets.UTF_8);
 
-            DockerCli.CmdResult started = commandRunner.run(
-                    dockerRunArgs(container, jobId, codeDir), DOCKER_RUN_TIMEOUT);
-            if (started.exitCode() != 0) {
-                dockerRunFailure = "docker run failed (exit " + started.exitCode()
-                        + (started.timedOut() ? ", timed out" : "") + "): " + started.stderr();
-            } else {
-                String createdId = DockerCli.firstLine(started, "");
-                if (!createdId.isBlank()) {
-                    target = createdId;
+            if (java) {
+                Files.createDirectories(classesDir);
+                long compileStarted = System.nanoTime();
+                PhaseOutcome compileOutcome = runPhase(
+                        javaCompileArgs(compileContainerName, jobId, jobDir),
+                        compileContainerName,
+                        JAVA_COMPILE_LIMIT,
+                        hostErrors);
+                compileMs = Duration.ofNanos(System.nanoTime() - compileStarted).toMillis();
+                compileTarget = compileOutcome.target();
+                compileRunFailed = compileOutcome.dockerRunFailed();
+
+                if (compileOutcome.dockerRunFailed()) {
+                    systemError = "javac container could not be started (SYSTEM_ERROR): "
+                            + compileOutcome.runFailureDetail();
+                } else if (compileOutcome.timedOut()) {
+                    systemError = "javac exceeded the " + JAVA_COMPILE_LIMIT.toSeconds()
+                            + " s compile limit (SYSTEM_ERROR, not a compile error)";
+                } else if (compileOutcome.exitCode() != null && compileOutcome.exitCode() != 0) {
+                    compileErrorText = sanitizeCompilerOutput(compileOutcome.logs().text());
+                } else if (!Files.exists(classesDir.resolve("Main.class"))) {
+                    systemError = "javac reported success but "
+                            + classesDir.resolve("Main.class")
+                            + " was not created: the non-root user (10001:10001) could not write "
+                            + "the mounted job folder. Refusing to loosen hardening flags or run as root.";
                 }
+            }
 
-                timedOut = awaitCompletion(target, hostErrors);
-
-                DockerCli.CmdResult exitProbe = commandRunner.run(
-                        List.of("inspect", "-f", "{{.State.ExitCode}}", target), DOCKER_CLEANUP_TIMEOUT);
-                exitCode = parseIntOr(exitProbe, hostErrors, -999);
-                oomKilled = Boolean.parseBoolean(DockerCli.firstLine(commandRunner.run(
-                        List.of("inspect", "-f", "{{.State.OOMKilled}}", target), DOCKER_CLEANUP_TIMEOUT), "false"));
-
-                logs = DockerCli.toLogsCapture(commandRunner.run(
-                        List.of("logs", target), DOCKER_LOGS_TIMEOUT));
+            if (systemError == null && compileErrorText == null) {
+                long runStarted = System.nanoTime();
+                runPhaseOutcome = runPhase(
+                        runArgs(sample, runContainerName, jobId, codeDir, classesDir),
+                        runContainerName,
+                        java ? javaRunTimeLimit() : PYTHON_TIME_LIMIT,
+                        hostErrors);
+                runMs = Duration.ofNanos(System.nanoTime() - runStarted).toMillis();
+                runTarget = runPhaseOutcome.target();
+                runRunFailed = runPhaseOutcome.dockerRunFailed();
             }
         } catch (IOException e) {
             hostErrors.append("host error: ").append(e).append('\n');
         } finally {
-            cleanupContainer(container, target, dockerRunFailure != null, cleanupErrors);
+            cleanupContainer(compileContainerName, compileTarget, compileRunFailed, cleanupErrors);
+            cleanupContainer(runContainerName, runTarget, runRunFailed, cleanupErrors);
+            deleteJobFolder(jobDir, cleanupErrors);
         }
 
         String cleanupError = cleanupErrors.toString();
-        if (dockerRunFailure != null) {
-            String detail = cleanupError.isEmpty()
-                    ? dockerRunFailure
-                    : dockerRunFailure + "\nCLEANUP ERRORS:\n" + cleanupError;
-            return new RunOutcome(
-                    sample.id(), sample.title(), "DOCKER_RUN_FAILED", null,
-                    elapsedMs(startedAt), false, !cleanupError.isEmpty(),
-                    0, 0, detail, cleanupError);
+        hostErrors.append(cleanupError);
+
+        if (systemError == null && runPhaseOutcome != null && runPhaseOutcome.dockerRunFailed()) {
+            systemError = runPhaseOutcome.runFailureDetail();
         }
 
-        hostErrors.append(cleanupError);
-        String result = classify(timedOut, oomKilled, exitCode);
-        String output = hostErrors.isEmpty()
-                ? logs.text()
-                : "HOST ERRORS:\n" + hostErrors + "---\n" + logs.text();
+        String result;
+        Integer exitCode = null;
+        boolean oomKilled = false;
+        boolean outputTruncated = false;
+        long drained = 0;
+        long retained = 0;
+        String exceptionClass = null;
+        String output;
+
+        if (systemError != null) {
+            result = SYSTEM_ERROR;
+            output = systemError;
+        } else if (compileErrorText != null) {
+            result = COMPILE_ERROR;
+            output = compileErrorText;
+        } else if (runPhaseOutcome != null) {
+            DockerCli.LogsCapture logs = runPhaseOutcome.logs();
+            exitCode = runPhaseOutcome.exitCode();
+            oomKilled = runPhaseOutcome.oomKilled();
+            outputTruncated = logs.truncated() || logs.limitExceeded();
+            drained = logs.drainedBytes();
+            retained = logs.retainedBytes();
+            String logsText = logs.text();
+            exceptionClass = exceptionClassFrom(logsText);
+            result = classify(runPhaseOutcome.timedOut(), oomKilled, exitCode,
+                    jvmReportedOutOfMemory(logsText, exitCode), logs.limitExceeded());
+            output = hostErrors.isEmpty()
+                    ? logsText
+                    : "HOST ERRORS:\n" + hostErrors + "---\n" + logsText;
+        } else {
+            result = SYSTEM_ERROR;
+            output = "no execution phase produced a result";
+        }
+
+        if (systemError != null || compileErrorText != null) {
+            output = hostErrors.isEmpty()
+                    ? output
+                    : output + "\nHOST ERRORS:\n" + hostErrors;
+            if (!cleanupError.isBlank()) {
+                output = output + "\nCLEANUP ERRORS:\n" + cleanupError;
+            }
+            outputTruncated = false;
+        }
+
         return new RunOutcome(
-                sample.id(), sample.title(), result, exitCode,
-                elapsedMs(startedAt), oomKilled,
-                logs.truncated() || hostErrors.length() > 0,
-                logs.drainedBytes(), logs.text().getBytes(StandardCharsets.UTF_8).length,
-                output, cleanupError);
+                sample.id(), sample.title(), sample.language(), result, exitCode,
+                Duration.ofNanos(System.nanoTime() - startedAt).toMillis(),
+                compileMs, runMs, oomKilled, exceptionClass,
+                outputTruncated, drained, retained, output, cleanupError);
+    }
+
+    // --- phases --------------------------------------------------------
+
+    /**
+     * One container phase: start with {@code docker run -d}, wait for
+     * completion under the given limit, then read exit code, OOM flag, and
+     * capped logs. Never removes the container; cleanup is centralised in the
+     * caller's finally block.
+     */
+    private PhaseOutcome runPhase(List<String> dockerArgs, String containerName, Duration limit,
+                                  StringBuilder hostErrors) {
+        String target = containerName;
+        DockerCli.LogsCapture logs = new DockerCli.LogsCapture("", false, 0, 0, false);
+        DockerCli.CmdResult started = commandRunner.run(dockerArgs, DOCKER_RUN_TIMEOUT);
+        if (started.exitCode() != 0) {
+            return new PhaseOutcome(true,
+                    "docker run failed (exit " + started.exitCode()
+                            + (started.timedOut() ? ", timed out" : "") + "): " + started.stderr(),
+                    false, null, false, logs, target);
+        }
+        String createdId = DockerCli.firstLine(started, "");
+        if (!createdId.isBlank()) {
+            target = createdId;
+        }
+
+        boolean timedOut = awaitCompletion(target, limit, hostErrors);
+
+        DockerCli.CmdResult exitProbe = commandRunner.run(
+                List.of("inspect", "-f", "{{.State.ExitCode}}", target), DOCKER_CLEANUP_TIMEOUT);
+        Integer exitCode = parseIntOr(exitProbe, hostErrors, -999);
+        boolean oomKilled = Boolean.parseBoolean(DockerCli.firstLine(commandRunner.run(
+                List.of("inspect", "-f", "{{.State.OOMKilled}}", target), DOCKER_CLEANUP_TIMEOUT), "false"));
+
+        logs = DockerCli.toLogsCapture(commandRunner.run(
+                List.of("logs", target), DOCKER_LOGS_TIMEOUT));
+        return new PhaseOutcome(false, null, timedOut, exitCode, oomKilled, logs, target);
+    }
+
+    private record PhaseOutcome(boolean dockerRunFailed, String runFailureDetail,
+                                 boolean timedOut, Integer exitCode, boolean oomKilled,
+                                 DockerCli.LogsCapture logs, String target) {
+    }
+
+    private List<String> javaCompileArgs(String container, String jobId, Path jobDir) {
+        List<String> args = new ArrayList<>();
+        args.add("run");
+        args.add("-d");
+        args.addAll(List.of("--name", container));
+        addHardeningFlags(args, jobId);
+        args.addAll(List.of("--workdir", "/work"));
+        // The compile phase is the ONLY phase with a writable bind mount.
+        args.addAll(List.of("-v", windowsFriendly(jobDir.toAbsolutePath()) + ":/work:rw"));
+        args.add(JAVA_IMAGE);
+        args.addAll(List.of("javac", "-d", "/work/classes", "/work/code/Main.java"));
+        return args;
+    }
+
+    private List<String> runArgs(Sample sample, String container, String jobId,
+                                 Path codeDir, Path classesDir) {
+        List<String> args = new ArrayList<>();
+        args.add("run");
+        args.add("-d");
+        args.addAll(List.of("--name", container));
+        addHardeningFlags(args, jobId);
+        if (sample.language() == Language.JAVA) {
+            args.addAll(List.of("--workdir", "/work"));
+            args.addAll(List.of("-v", windowsFriendly(classesDir.toAbsolutePath()) + ":/work:ro"));
+            args.add(JAVA_IMAGE);
+            args.addAll(List.of("java", JAVA_HEAP_FLAG, "-XX:+UseSerialGC", "-cp", "/work", "Main"));
+        } else {
+            args.addAll(List.of("--workdir", "/code"));
+            args.addAll(List.of("-v", windowsFriendly(codeDir.toAbsolutePath()) + ":/code:ro"));
+            args.add(PYTHON_IMAGE);
+            args.addAll(List.of("python", "/code/main.py"));
+        }
+        return args;
+    }
+
+    private void addHardeningFlags(List<String> args, String jobId) {
+        args.addAll(List.of(
+                "--user", "10001:10001",
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges:true",
+                "--network", "none",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+                "--pids-limit", "64",
+                "--memory", CONTAINER_MEMORY_MB + "m",
+                "--memory-swap", CONTAINER_MEMORY_MB + "m",
+                "--cpus", "1",
+                "--log-opt", "max-size=1m",
+                "--log-opt", "max-file=1",
+                "--label", "codeaddict.job=" + jobId
+        ));
+    }
+
+    // --- classification and text handling -------------------------------
+
+    static String classify(boolean timedOut, boolean oomKilled, Integer exitCode,
+                           boolean jvmOomReported, boolean outputLimitExceeded) {
+        if (timedOut) {
+            return TIME_LIMIT;
+        }
+        if (oomKilled || jvmOomReported) {
+            return MEMORY_LIMIT;
+        }
+        if (exitCode != null && exitCode != 0) {
+            return RUNTIME_ERROR;
+        }
+        if (outputLimitExceeded) {
+            return OUTPUT_LIMIT;
+        }
+        return OK;
+    }
+
+    /**
+     * MEMORY_LIMIT from an OutOfMemoryError only when the JVM itself reported
+     * it (line-anchored report) AND the process exited non-zero. A program
+     * that merely prints the text and exits normally stays OK.
+     */
+    static boolean jvmReportedOutOfMemory(String text, Integer exitCode) {
+        if (exitCode == null || exitCode == 0 || text == null) {
+            return false;
+        }
+        return JVM_OOM_PATTERN.matcher(text).find();
+    }
+
+    static String exceptionClassFrom(String text) {
+        if (text == null) {
+            return null;
+        }
+        Matcher matcher = JVM_EXCEPTION_CLASS_PATTERN.matcher(text);
+        return matcher.find() ? matcher.group(1) : null;
+    }
+
+    /**
+     * Strips container paths (keeps {@code Main.java:line:} so line numbers
+     * survive), then trims to at most 2,000 characters keeping both a head
+     * and a tail of the compiler output.
+     */
+    static String sanitizeCompilerOutput(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "(javac produced no output)";
+        }
+        String s = raw
+                .replace("/work/code/", "")
+                .replace("/work/", "")
+                .replaceAll("(?m)^/[^\\s:]*Main\\.java", "Main.java");
+        if (s.length() > COMPILER_OUTPUT_MAX_CHARS) {
+            int head = 1_700;
+            int tail = 250;
+            s = s.substring(0, head)
+                    + "\n...[compiler output truncated]...\n"
+                    + s.substring(s.length() - tail);
+        }
+        return s.trim();
+    }
+
+    // --- waiting, cleanup, utilities ------------------------------------
+
+    /** Legacy signature kept for the Python limit and existing tests. */
+    boolean awaitCompletion(String container, StringBuilder hostErrors) {
+        return awaitCompletion(container, PYTHON_TIME_LIMIT, hostErrors);
+    }
+
+    /**
+     * Polls the container status until it exits or the phase deadline passes.
+     * Each inspect call receives only the time remaining before the deadline,
+     * so a slow daemon cannot push past it. When time runs out the method
+     * performs one final state check with a short, independent timeout: it
+     * reads StartedAt and FinishedAt to determine whether the container
+     * actually finished within the limit. If yes, the real exit is returned.
+     * If the container is still running, or the state cannot be read, docker
+     * kill is issued, the error (if any) is recorded, and a timeout is
+     * returned.
+     *
+     * @return true if the phase timed out, false if it finished in time
+     */
+    boolean awaitCompletion(String container, Duration limit, StringBuilder hostErrors) {
+        // Capture nanoTime and Instant at the same point so the two clocks are aligned.
+        long deadlineNanos = System.nanoTime() + limit.toNanos();
+        Instant deadlineInstant = Instant.now(clock).plus(limit);
+
+        while (true) {
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0) {
+                break;
+            }
+            Duration inspectTimeout = Duration.ofNanos(
+                    Math.min(remainingNanos, DOCKER_CLEANUP_TIMEOUT.toNanos()));
+            DockerCli.CmdResult status = commandRunner.run(
+                    List.of("inspect", "-f", "{{.State.Status}}", container), inspectTimeout);
+
+            if (status.exitCode() == 0 && "exited".equals(status.stdout())) {
+                return false;
+            }
+            sleepQuietly(50);
+        }
+
+        return checkFinalState(container, deadlineInstant, hostErrors);
+    }
+
+    /**
+     * Reads the container's StartedAt and FinishedAt with a short independent
+     * timeout. FinishedAt is compared against the wall-clock deadline Instant
+     * (not against the runtime duration): if FinishedAt is at or before the
+     * deadline the sample finished in time; if it is after the deadline, or
+     * equals Docker's zero date (0001-01-01T00:00:00Z — meaning the container
+     * never finished), or cannot be parsed, the phase timed out.
+     */
+    private boolean checkFinalState(String container, Instant deadlineInstant, StringBuilder hostErrors) {
+        // Docker's sentinel value for "not finished yet"
+        final Instant DOCKER_ZERO = Instant.parse("0001-01-01T00:00:00Z");
+
+        DockerCli.CmdResult state = commandRunner.run(
+                List.of("inspect", "-f",
+                        "{{.State.Status}}|{{.State.StartedAt}}|{{.State.FinishedAt}}",
+                        container),
+                FINAL_STATE_TIMEOUT);
+
+        if (state.exitCode() == 0 && !state.stdout().isBlank()) {
+            String[] parts = state.stdout().split("\\|", -1);
+            String status = parts[0].trim();
+            if ("exited".equals(status) && parts.length >= 3) {
+                try {
+                    Instant finished = Instant.parse(parts[2].trim());
+                    // Zero date means Docker has not recorded a real finish time.
+                    if (!finished.equals(DOCKER_ZERO) && !finished.isAfter(deadlineInstant)) {
+                        return false; // finished at or before the wall-clock deadline
+                    }
+                } catch (Exception ignored) {
+                    // unparseable FinishedAt falls through to kill
+                }
+            }
+        } else if (state.exitCode() != 0) {
+            hostErrors.append("final state check failed (exit ").append(state.exitCode())
+                    .append(state.timedOut() ? ", timed out" : "")
+                    .append("): ").append(state.stderr()).append('\n');
+        }
+
+        // Container is still running, missed the deadline, or state unreadable: kill it.
+        DockerCli.CmdResult kill = commandRunner.run(
+                List.of("kill", container), DOCKER_CLEANUP_TIMEOUT);
+        if (kill.exitCode() != 0) {
+            hostErrors.append("docker kill failed (exit ").append(kill.exitCode())
+                    .append(kill.timedOut() ? ", timed out" : "")
+                    .append("): ").append(kill.stderr()).append('\n');
+        }
+        return true;
     }
 
     private void cleanupContainer(String container, String target, boolean dockerRunFailed,
@@ -175,6 +559,27 @@ final class SandboxRunner {
         }
     }
 
+    /**
+     * Deletes the per-job folder (source and classes) recursively, always,
+     * including after failures — target/ content is never kept or committed.
+     */
+    private static void deleteJobFolder(Path jobDir, StringBuilder cleanupErrors) {
+        if (jobDir == null || !Files.exists(jobDir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(jobDir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.delete(path);
+                } catch (IOException e) {
+                    appendCleanupError(cleanupErrors, "could not delete " + path + ": " + e);
+                }
+            });
+        } catch (IOException | RuntimeException e) {
+            appendCleanupError(cleanupErrors, "job folder cleanup failed: " + e);
+        }
+    }
+
     private static boolean isNoSuchContainer(String stderr) {
         String lower = stderr.toLowerCase(Locale.ROOT);
         return lower.contains("no such container") || lower.contains("no such object");
@@ -182,117 +587,6 @@ final class SandboxRunner {
 
     private static void appendCleanupError(StringBuilder cleanupErrors, String message) {
         cleanupErrors.append(message.trim()).append('\n');
-    }
-
-    /**
-     * Polls the container status until it exits or the sample deadline passes.
-     *
-     * <p>Each inspect call receives only the time remaining before the deadline,
-     * so a slow daemon cannot push past it. When time runs out the method
-     * performs one final state check with a short, independent timeout: it reads
-     * StartedAt and FinishedAt to determine whether the container actually
-     * finished within the sample limit. If yes, the real exit is returned. If
-     * the container is still running, or the state cannot be read, docker kill
-     * is issued, the error (if any) is recorded, and TIMEOUT is returned.
-     *
-     * @return true if the sample timed out, false if it finished in time
-     */
-    boolean awaitCompletion(String container, StringBuilder hostErrors) {
-        // Capture nanoTime and Instant at the same point so the two clocks are aligned.
-        long deadlineNanos = System.nanoTime() + SAMPLE_TIME_LIMIT.toNanos();
-        Instant deadlineInstant = Instant.now(clock).plus(SAMPLE_TIME_LIMIT);
-
-        while (true) {
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0) {
-                break;
-            }
-            Duration inspectTimeout = Duration.ofNanos(
-                    Math.min(remainingNanos, DOCKER_CLEANUP_TIMEOUT.toNanos()));
-            DockerCli.CmdResult status = commandRunner.run(
-                    List.of("inspect", "-f", "{{.State.Status}}", container), inspectTimeout);
-
-            if (status.exitCode() == 0 && "exited".equals(status.stdout())) {
-                return false;
-            }
-            sleepQuietly(50);
-        }
-
-        return checkFinalState(container, deadlineInstant, hostErrors);
-    }
-
-    /**
-     * Reads the container's StartedAt and FinishedAt with a short independent
-     * timeout. FinishedAt is compared against the wall-clock deadline Instant
-     * (not against the runtime duration): if FinishedAt is at or before the
-     * deadline the sample finished in time; if it is after the deadline, or
-     * equals Docker's zero date (0001-01-01T00:00:00Z — meaning the container
-     * never finished), or cannot be parsed, the sample is TIMEOUT.
-     */
-    private boolean checkFinalState(String container, Instant deadlineInstant, StringBuilder hostErrors) {
-        // Docker's sentinel value for "not finished yet"
-        final Instant DOCKER_ZERO = Instant.parse("0001-01-01T00:00:00Z");
-
-        DockerCli.CmdResult state = commandRunner.run(
-                List.of("inspect", "-f",
-                        "{{.State.Status}}|{{.State.StartedAt}}|{{.State.FinishedAt}}",
-                        container),
-                FINAL_STATE_TIMEOUT);
-
-        if (state.exitCode() == 0 && !state.stdout().isBlank()) {
-            String[] parts = state.stdout().split("\\|", -1);
-            String status = parts[0].trim();
-            if ("exited".equals(status) && parts.length >= 3) {
-                try {
-                    Instant finished = Instant.parse(parts[2].trim());
-                    // Zero date means Docker has not recorded a real finish time.
-                    if (!finished.equals(DOCKER_ZERO) && !finished.isAfter(deadlineInstant)) {
-                        return false; // finished at or before the wall-clock deadline
-                    }
-                } catch (Exception ignored) {
-                    // unparseable FinishedAt falls through to kill
-                }
-            }
-        } else if (state.exitCode() != 0) {
-            hostErrors.append("final state check failed (exit ").append(state.exitCode())
-                    .append(state.timedOut() ? ", timed out" : "")
-                    .append("): ").append(state.stderr()).append('\n');
-        }
-
-        // Container is still running, missed the deadline, or state unreadable: kill it.
-        DockerCli.CmdResult kill = commandRunner.run(
-                List.of("kill", container), DOCKER_CLEANUP_TIMEOUT);
-        if (kill.exitCode() != 0) {
-            hostErrors.append("docker kill failed (exit ").append(kill.exitCode())
-                    .append(kill.timedOut() ? ", timed out" : "")
-                    .append("): ").append(kill.stderr()).append('\n');
-        }
-        return true;
-    }
-
-    private List<String> dockerRunArgs(String container, String jobId, Path codeDir) {
-        String mount = windowsFriendly(codeDir.toAbsolutePath()) + ":/code:ro";
-        return new ArrayList<>(List.of(
-                "run", "-d",
-                "--name", container,
-                "--user", "10001:10001",
-                "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges:true",
-                "--network", "none",
-                "--read-only",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
-                "--pids-limit", "64",
-                "--memory", "256m",
-                "--memory-swap", "256m",
-                "--cpus", "1",
-                "--log-opt", "max-size=1m",
-                "--log-opt", "max-file=1",
-                "--label", "codeaddict.job=" + jobId,
-                "--workdir", "/code",
-                "-v", mount,
-                IMAGE,
-                "python", "/code/main.py"
-        ));
     }
 
     private static Integer parseIntOr(DockerCli.CmdResult probe, StringBuilder hostErrors, int fallback) {
@@ -303,23 +597,6 @@ final class SandboxRunner {
                     .append(probe.exitCode()).append("): ").append(probe.stderr()).append('\n');
             return fallback;
         }
-    }
-
-    private static String classify(boolean timedOut, boolean oomKilled, Integer exitCode) {
-        if (timedOut) {
-            return "TIMEOUT";
-        }
-        if (oomKilled) {
-            return "OOM_KILLED";
-        }
-        if (exitCode != null && exitCode == 0) {
-            return "OK";
-        }
-        return "FAILED";
-    }
-
-    private static long elapsedMs(long startedAt) {
-        return Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
     }
 
     static void sleepQuietly(long millis) {

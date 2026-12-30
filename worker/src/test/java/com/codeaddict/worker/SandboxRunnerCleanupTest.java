@@ -46,7 +46,8 @@ class SandboxRunnerCleanupTest {
 
         RunOutcome outcome = new SandboxRunner(tempDir, fake).run(sample());
 
-        assertEquals("OK", outcome.result());
+        assertEquals("OUTPUT_LIMIT", outcome.result(),
+                "a normally exiting program whose output passed the 64 KB cap is OUTPUT_LIMIT");
         assertEquals(0, outcome.exitCode());
         assertEquals("", outcome.cleanupError());
         assertTrue(commands.contains("rm -f created-id"));
@@ -83,7 +84,7 @@ class SandboxRunnerCleanupTest {
 
         RunOutcome outcome = new SandboxRunner(tempDir, fake).run(sample());
 
-        assertEquals("TIMEOUT", outcome.result());
+        assertEquals("TIME_LIMIT", outcome.result());
         assertEquals("", outcome.cleanupError());
         assertTrue(commands.contains("kill timeout-id"));
         assertTrue(commands.contains("rm -f timeout-id"));
@@ -113,7 +114,7 @@ class SandboxRunnerCleanupTest {
 
         RunOutcome outcome = new SandboxRunner(tempDir, fake).run(sample());
 
-        assertEquals("OOM_KILLED", outcome.result());
+        assertEquals("MEMORY_LIMIT", outcome.result());
         assertTrue(outcome.oomKilled());
         assertEquals("", outcome.cleanupError());
         assertTrue(commands.contains("rm -f oom-id"));
@@ -143,7 +144,7 @@ class SandboxRunnerCleanupTest {
 
         RunOutcome outcome = new SandboxRunner(tempDir, fake).run(sample());
 
-        assertEquals("FAILED", outcome.result());
+        assertEquals("RUNTIME_ERROR", outcome.result());
         assertEquals(1, outcome.exitCode());
         assertTrue(outcome.output().contains("ZeroDivisionError"));
         assertEquals("", outcome.cleanupError());
@@ -171,7 +172,8 @@ class SandboxRunnerCleanupTest {
         assertFalse(outcome.oomKilled());
         assertTrue(outcome.output().contains("hello output"));
         assertTrue(outcome.output().contains("HOST ERRORS:"));
-        assertTrue(outcome.outputTruncated());
+        assertFalse(outcome.outputTruncated(),
+                "host/cleanup errors must not fake an output-limit hit");
         assertTrue(outcome.cleanupError().contains("docker rm failed"), outcome.cleanupError());
         assertTrue(outcome.cleanupError().contains("still exists"), outcome.cleanupError());
     }
@@ -254,7 +256,7 @@ class SandboxRunnerCleanupTest {
 
         RunOutcome outcome = new SandboxRunner(tempDir, fake).run(sample());
 
-        assertEquals("DOCKER_RUN_FAILED", outcome.result());
+        assertEquals("SYSTEM_ERROR", outcome.result());
         assertEquals("", outcome.cleanupError(), "late-created container must be removed cleanly");
         assertTrue(outcome.output().contains("docker run failed"));
         assertFalse(outcome.output().contains("CLEANUP ERRORS"));
@@ -275,7 +277,7 @@ class SandboxRunnerCleanupTest {
 
         RunOutcome outcome = new SandboxRunner(tempDir, fake).run(sample());
 
-        assertEquals("DOCKER_RUN_FAILED", outcome.result());
+        assertEquals("SYSTEM_ERROR", outcome.result());
         assertTrue(outcome.cleanupError().contains("docker rm failed"), outcome.cleanupError());
         assertTrue(outcome.output().contains("docker run failed"));
         assertTrue(outcome.output().contains("CLEANUP ERRORS"));
