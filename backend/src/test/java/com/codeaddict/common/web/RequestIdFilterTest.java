@@ -20,7 +20,7 @@ class RequestIdFilterTest {
 
     @Test
     void generatesServerSideIdIgnoresClientHeaderAndCleansUp() throws Exception {
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/auth/me");
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/v1/auth/me");
         request.addHeader(ApiErrorResponse.HEADER_NAME, "client-supplied-id");
         MockHttpServletResponse response = new MockHttpServletResponse();
         AtomicReference<String> mdcInside = new AtomicReference<>();
@@ -49,7 +49,7 @@ class RequestIdFilterTest {
 
     @Test
     void errorWriterMatchesHeaderAndFallsBackWhenFilterWasAbsent() throws Exception {
-        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/auth/me");
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/v1/auth/me");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         ApiErrorResponse.write(request, response, new ObjectMapper(), HttpStatus.UNAUTHORIZED,

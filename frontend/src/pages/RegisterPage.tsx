@@ -1,6 +1,6 @@
 ﻿import { FormEvent, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { register } from '../auth';
+import { formatAuthErrorMessage, register, type AuthError } from '../auth';
 
 export function RegisterPage() {
   const navigate = useNavigate();
@@ -21,9 +21,9 @@ export function RegisterPage() {
       await register({ name, email, password, privacyNoticeAccepted });
       navigate('/login');
     } catch (err) {
-      const e = err as Error & { fieldErrors?: Record<string, string> };
-      setError(e.message || 'Registration failed');
-      setFieldErrors(e.fieldErrors ?? {});
+      const e = err as AuthError | null | undefined;
+      setError(formatAuthErrorMessage(err, 'Registration failed'));
+      setFieldErrors(e?.fieldErrors ?? {});
     } finally {
       setSubmitting(false);
     }

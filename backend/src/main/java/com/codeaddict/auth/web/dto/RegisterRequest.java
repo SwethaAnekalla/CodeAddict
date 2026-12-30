@@ -1,5 +1,6 @@
 package com.codeaddict.auth.web.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
@@ -7,6 +8,7 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
+@JsonIgnoreProperties(ignoreUnknown = false)
 public class RegisterRequest {
 
     @NotBlank(message = "Name is required")
@@ -20,7 +22,7 @@ public class RegisterRequest {
 
     @NotBlank(message = "Password is required")
     @Size(min = 8, max = 128, message = "Password must be 8-128 characters")
-    @Pattern(regexp = ".*\\d.*", message = "Password must contain a digit")
+    @Pattern(regexp = "(?s).*\\d.*", message = "Password must contain a digit")
     private String password;
 
     @NotNull(message = "Privacy notice must be acknowledged")

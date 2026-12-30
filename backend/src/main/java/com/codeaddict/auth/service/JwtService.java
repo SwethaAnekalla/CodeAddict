@@ -2,9 +2,12 @@ package com.codeaddict.auth.service;
 
 import com.codeaddict.auth.config.JwtProperties;
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.UnsupportedJwtException;
 import io.jsonwebtoken.security.Keys;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
 import java.util.Locale;
@@ -24,9 +27,11 @@ public class JwtService {
 
     private final JwtProperties properties;
     private final SecretKey key;
+    private final Clock clock;
 
-    public JwtService(JwtProperties properties) {
+    public JwtService(JwtProperties properties, Clock clock) {
         this.properties = properties;
+        this.clock = clock;
         String secret = properties.getSecret() == null ? "" : properties.getSecret().trim();
         if (secret.isBlank() || secret.length() < 32) {
             throw new IllegalStateException("JWT_SECRET must be configured with at least 32 characters");
@@ -41,7 +46,7 @@ public class JwtService {
     }
 
     public String generateToken(Long userId, String email, String role) {
-        Instant now = Instant.now();
+        Instant now = clock.instant();
         Instant expiry = now.plusMillis(properties.getExpirationMs());
         return Jwts.builder()
                 .subject(String.valueOf(userId))
@@ -49,16 +54,20 @@ public class JwtService {
                 .claim("role", role)
                 .issuedAt(Date.from(now))
                 .expiration(Date.from(expiry))
-                .signWith(key)
+                .signWith(key, Jwts.SIG.HS256)
                 .compact();
     }
 
     public Claims parseAndValidate(String token) {
-        return Jwts.parser()
+        Jws<Claims> jws = Jwts.parser()
                 .verifyWith(key)
+                .clock(() -> Date.from(clock.instant()))
                 .build()
-                .parseSignedClaims(token)
-                .getPayload();
+                .parseSignedClaims(token);
+        if (!Jwts.SIG.HS256.getId().equals(jws.getHeader().getAlgorithm())) {
+            throw new UnsupportedJwtException("Only HS256 tokens are accepted");
+        }
+        return jws.getPayload();
     }
 
     public long getExpirationMs() {

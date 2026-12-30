@@ -2,9 +2,13 @@ package com.codeaddict.common.config;
 
 import com.codeaddict.auth.config.CookieProperties;
 import com.codeaddict.auth.config.CorsProperties;
+import com.codeaddict.auth.security.ClientIpResolver;
 import com.codeaddict.auth.security.JwtAuthenticationFilter;
 import com.codeaddict.auth.security.JwtCookieService;
+import com.codeaddict.auth.security.RateLimitFilter;
+import com.codeaddict.auth.service.IpRateLimiter;
 import com.codeaddict.auth.service.JwtService;
+import com.codeaddict.auth.web.AuthController;
 import com.codeaddict.common.web.ApiErrorResponse;
 import com.codeaddict.user.persistence.UserRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -21,6 +25,7 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.csrf.CookieCsrfTokenRepository;
+import org.springframework.security.web.csrf.CsrfFilter;
 import org.springframework.security.web.csrf.CsrfException;
 import org.springframework.security.web.csrf.CsrfTokenRepository;
 import org.springframework.web.cors.CorsConfiguration;
@@ -41,7 +46,7 @@ public class SecurityConfig {
         configuration.setAllowedOrigins(corsProperties.getAllowedOrigins());
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-XSRF-TOKEN", "X-CSRF-TOKEN"));
-        configuration.setExposedHeaders(List.of(ApiErrorResponse.HEADER_NAME));
+        configuration.setExposedHeaders(List.of(ApiErrorResponse.HEADER_NAME, "Retry-After"));
         configuration.setAllowCredentials(true);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);
@@ -51,20 +56,18 @@ public class SecurityConfig {
     @Bean
     CsrfTokenRepository csrfTokenRepository(CookieProperties cookieProperties) {
         CookieCsrfTokenRepository repository = CookieCsrfTokenRepository.withHttpOnlyFalse();
-        repository.setCookieCustomizer(cookie -> {
-            cookie.path("/").sameSite(cookieProperties.getSameSite());
-            if (cookieProperties.isSecure()) {
-                cookie.secure(true);
-            }
-        });
+        repository.setSecure(cookieProperties.isSecure() ? Boolean.TRUE : null);
+        repository.setCookieCustomizer(cookie ->
+                cookie.path("/").sameSite(cookieProperties.getSameSite()));
         return repository;
     }
 
     @Bean
     JwtAuthenticationFilter jwtAuthenticationFilter(JwtService jwtService,
-                                                    JwtCookieService jwtCookieService,
-                                                    UserRepository userRepository) {
-        return new JwtAuthenticationFilter(jwtService, jwtCookieService, userRepository);
+                                                     JwtCookieService jwtCookieService,
+                                                     UserRepository userRepository,
+                                                     ObjectMapper objectMapper) {
+        return new JwtAuthenticationFilter(jwtService, jwtCookieService, userRepository, objectMapper);
     }
 
     @Bean
@@ -77,8 +80,23 @@ public class SecurityConfig {
     }
 
     @Bean
+    RateLimitFilter rateLimitFilter(IpRateLimiter rateLimiter,
+                                    ClientIpResolver clientIpResolver,
+                                    ObjectMapper objectMapper) {
+        return new RateLimitFilter(rateLimiter, clientIpResolver, objectMapper);
+    }
+
+    @Bean
+    FilterRegistrationBean<RateLimitFilter> rateLimitFilterRegistration(RateLimitFilter rateLimitFilter) {
+        FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(rateLimitFilter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http,
                                             JwtAuthenticationFilter jwtAuthenticationFilter,
+                                            RateLimitFilter rateLimitFilter,
                                             JwtCookieService jwtCookieService,
                                             CorsConfigurationSource corsConfigurationSource,
                                             CsrfTokenRepository csrfTokenRepository,
@@ -89,7 +107,7 @@ public class SecurityConfig {
                 .httpBasic(basic -> basic.disable())
                 .formLogin(form -> form.disable())
                 .logout(logout -> logout
-                        .logoutUrl("/api/auth/logout")
+                        .logoutUrl(AuthController.BASE_PATH + "/logout")
                         .logoutSuccessHandler((request, response, authentication) -> {
                             jwtCookieService.clearCookie(request, response);
                             response.setStatus(HttpServletResponse.SC_NO_CONTENT);
@@ -97,8 +115,11 @@ public class SecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .requestMatchers("/actuator/health", "/api/auth/csrf",
-                                "/api/auth/register", "/api/auth/login", "/api/auth/logout").permitAll()
+                        .requestMatchers("/actuator/health",
+                                AuthController.BASE_PATH + "/csrf",
+                                AuthController.BASE_PATH + "/register",
+                                AuthController.BASE_PATH + "/login",
+                                AuthController.BASE_PATH + "/logout").permitAll()
                         .anyRequest().authenticated())
                 .exceptionHandling(ex -> ex
                         .authenticationEntryPoint((request, response, authException) ->
@@ -112,6 +133,7 @@ public class SecurityConfig {
                                     csrf ? "CSRF_FAILED" : "ACCESS_DENIED",
                                     csrf ? "CSRF token missing or invalid" : "Access denied", null);
                         }))
+                .addFilterBefore(rateLimitFilter, CsrfFilter.class)
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
         return http.build();
     }

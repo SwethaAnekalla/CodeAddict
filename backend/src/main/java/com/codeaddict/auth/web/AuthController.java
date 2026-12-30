@@ -24,8 +24,10 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
-@RequestMapping("/api/auth")
+@RequestMapping(AuthController.BASE_PATH)
 public class AuthController {
+
+    public static final String BASE_PATH = "/api/v1/auth";
 
     private final AuthService authService;
     private final JwtCookieService jwtCookieService;

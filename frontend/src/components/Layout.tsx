@@ -1,9 +1,10 @@
-﻿import { createContext, useContext, useEffect, useState } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { logout as logoutRequest, me, type User } from '../auth';
+﻿import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { logout as logoutRequest, me, onUnauthorized, type User } from '../auth';
 
 type AuthContextValue = {
   user: User | null;
+  authChecked: boolean;
   setUser: (user: User | null) => void;
   logout: () => Promise<void>;
 };
@@ -27,14 +28,54 @@ const NAV_ITEMS = [
 
 export function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUserState] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const userRef = useRef<User | null>(null);
   const navigate = useNavigate();
+  const location = useLocation();
+  const locationRef = useRef(location);
+  locationRef.current = location;
+
+  const setUser = useCallback((next: User | null) => {
+    userRef.current = next;
+    setUserState(next);
+  }, []);
 
   useEffect(() => {
+    let cancelled = false;
     me()
-      .then(setUser)
-      .catch(() => setUser(null));
-  }, []);
+      .then((currentUser) => {
+        if (!cancelled) setUser(currentUser);
+      })
+      .catch(() => {
+        if (!cancelled) setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) setAuthChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setUser]);
+
+  useEffect(() => {
+    return onUnauthorized(() => {
+      if (userRef.current === null) {
+        setUser(null);
+        return;
+      }
+      const pathname = locationRef.current.pathname;
+      const search = locationRef.current.search;
+      const alreadyOnAuthPage = pathname === '/login' || pathname === '/register';
+      setUser(null);
+      navigate('/login', {
+        replace: true,
+        state: alreadyOnAuthPage
+          ? { sessionExpired: true }
+          : { from: pathname + search, sessionExpired: true },
+      });
+    });
+  }, [navigate, setUser]);
 
   async function logout() {
     try {
@@ -68,7 +109,7 @@ export function Layout() {
   );
 
   return (
-    <AuthContext.Provider value={{ user, setUser, logout }}>
+    <AuthContext.Provider value={{ user, authChecked, setUser, logout }}>
       <div className="flex h-full min-h-screen flex-col bg-slate-100 text-slate-900">
         <header className="flex h-12 shrink-0 items-center gap-2 bg-slate-900 px-2 text-white sm:px-4">
           <button
