@@ -84,7 +84,7 @@ class JavaExecutionTest {
                 return ok("exited");
             }
             if (cmd.contains("StartedAt")) {
-                return ok("running||");
+                return ok("|");
             }
             if (cmd.contains("{{.State.ExitCode}}")) {
                 return ok(compileTarget ? compileExit : runTarget ? runExit : "0");
@@ -112,7 +112,7 @@ class JavaExecutionTest {
         }
 
         /** Simulates javac having written the class file into the job folder. */
-        private void writeCompiledClassMarker() {
+        void writeCompiledClassMarker() {
             try (Stream<Path> walk = Files.walk(sandboxRoot)) {
                 walk.filter(p -> p.getFileName().toString().equals("Main.java"))
                         .map(p -> p.getParent().getParent().resolve("classes"))
@@ -176,6 +176,8 @@ class JavaExecutionTest {
         assertTrue(outcome.runMs() >= 0);
         assertEquals(Language.JAVA, outcome.language());
         assertNull(outcome.exceptionClass());
+        assertNull(outcome.startedAt(), "blank probe values must surface as null");
+        assertNull(outcome.finishedAt(), "blank probe values must surface as null");
     }
 
     @Test
@@ -297,6 +299,45 @@ class JavaExecutionTest {
 
         assertEquals(SandboxRunner.OUTPUT_LIMIT, outcome.result());
         assertTrue(outcome.outputTruncated());
+    }
+
+    /**
+     * Rotation regression: json-file rotation (max-size/max-file) can shrink
+     * what a post-hoc `docker logs` returns below the 64 KB cap even though
+     * the program wrote megabytes. The live follow (`docker logs -f` from
+     * container start) must supply the output metrics, so classification may
+     * not depend on the rotated-away residue.
+     */
+    @Test
+    void outputLimitSurvivesLogRotationShrinkingStoredLogs() {
+        FakeDocker fake = new FakeDocker() {
+            @Override
+            public DockerCli.CmdResult run(List<String> args, java.time.Duration timeout) {
+                String cmd = String.join(" ", args);
+                if (cmd.startsWith("logs -f ")) {
+                    // The compile phase's live follow arrives first: satisfy
+                    // the class-file marker here too, then report the run
+                    // phase's real ~2 MB live-counted output.
+                    writeCompiledClassMarker();
+                    return new DockerCli.CmdResult(0, "y".repeat(60_000), "",
+                            false, true, 2_000_000);
+                }
+                if (cmd.startsWith("logs ")) {
+                    writeCompiledClassMarker(); // keep the compile phase happy
+                    // Rotation left only ~50 KB stored: post-hoc logs look small.
+                    return new DockerCli.CmdResult(0, "y".repeat(50_000), "",
+                            false, false, 50_000);
+                }
+                return super.run(args, timeout);
+            }
+        };
+        fake.runExit = "0";
+        RunOutcome outcome = new SandboxRunner(sandboxRoot, fake).run(javaSample());
+
+        assertEquals(SandboxRunner.OUTPUT_LIMIT, outcome.result(),
+                "classification must come from live-counted output, not rotated stored logs");
+        assertTrue(outcome.outputDrainedBytes() >= 2_000_000,
+                "drained bytes must reflect the live count: " + outcome.outputDrainedBytes());
     }
 
     // ------------------------------------------------------------------

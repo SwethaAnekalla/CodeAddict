@@ -14,6 +14,12 @@ public final class WorkerPrototype {
         Path sandboxRoot = Path.of("target", "sandbox");
         SandboxRunner runner = new SandboxRunner(sandboxRoot);
 
+        if (args.length > 0 && "repeat-java-hello".equals(args[0])) {
+            int times = args.length > 1 ? Integer.parseInt(args[1]) : 10;
+            repeatJavaHello(runner, times);
+            return;
+        }
+
         System.out.println("CodeAddict worker prototype: " + Samples.all().size() + " samples");
         System.out.println("Java limits: run "
                 + SandboxRunner.javaRunTimeLimit().toMillis() + " ms (configurable via"
@@ -71,5 +77,40 @@ public final class WorkerPrototype {
     }
 
     private WorkerPrototype() {
+    }
+
+    /**
+     * Timing-evidence mode: runs the java-hello sample repeatedly and prints,
+     * per run, the Docker-reported StartedAt/FinishedAt (and the duration
+     * between them), the host-measured run time, and the result — so the
+     * container-lifetime measurement behind TIME_LIMIT can be compared with
+     * the orchestration overhead behind runMs.
+     */
+    private static void repeatJavaHello(SandboxRunner runner, int times) {
+        Sample hello = Samples.all().stream()
+                .filter(s -> s.id().equals("java-hello"))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("java-hello sample missing"));
+        int ok = 0;
+        System.out.println("java-hello x" + times + ", Java run limit "
+                + SandboxRunner.javaRunTimeLimit().toMillis() + " ms");
+        System.out.println("run result startedAt finishedAt containerMs runMs");
+        for (int i = 1; i <= times; i++) {
+            RunOutcome outcome = runner.run(hello);
+            String containerMs;
+            try {
+                java.time.Instant start = java.time.Instant.parse(outcome.startedAt());
+                java.time.Instant end = java.time.Instant.parse(outcome.finishedAt());
+                containerMs = String.valueOf(java.time.Duration.between(start, end).toMillis());
+            } catch (Exception unparsable) {
+                containerMs = "n/a";
+            }
+            if ("OK".equals(outcome.result())) {
+                ok++;
+            }
+            System.out.println(i + " " + outcome.result() + " " + outcome.startedAt()
+                    + " " + outcome.finishedAt() + " " + containerMs + " " + outcome.runMs());
+        }
+        System.out.println("summary: " + ok + "/" + times + " OK");
     }
 }

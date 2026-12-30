@@ -48,12 +48,21 @@ the local `docker` CLI through `ProcessBuilder`.
   ring buffer regardless of the shared pool, so the real end of stderr —
   where uncaught exceptions are reported — survives even a stdout flood that
   consumed the whole pool.
-- Output from `docker logs` is capped at 64 KB. OUTPUT_LIMIT detection does
-  not rely on the stored log size (json-file rotation with `max-size=1m
-  max-file=1` can itself shrink what `docker logs` returns): it is concluded
-  from bytes actually drained past the cap, so both a ~100 KB finite output
-  and a ~2 MB finite output are reliably classified OUTPUT_LIMIT when the
-  program exits normally.
+- **Live output counting:** output metrics (drained bytes, truncation, and the
+  retained text) come from a `docker logs -f` follower that starts the moment
+  the container exists and ends when the container exits or is killed.
+  Because the follower consumes bytes as the program writes them, json-file
+  rotation (`max-size=1m max-file=1`) cannot shrink the count: a program that
+  emitted 2 MB is classified OUTPUT_LIMIT even when rotation leaves well under
+  64 KB stored for a post-hoc `docker logs`. A post-hoc `docker logs` call
+  remains only as a fallback when the live follower itself fails, and that
+  failure is reported as a host error. A regression test simulates rotation
+  leaving ~50 KB stored while the live count sees 2 MB and requires
+  OUTPUT_LIMIT.
+- Output from `docker logs` is capped at 64 KB. OUTPUT_LIMIT detection uses
+  the live follower's per-stream drained/retained counters, so both a ~100 KB
+  finite output and a ~2 MB finite output are reliably classified
+  OUTPUT_LIMIT when the program exits normally.
 - `--rm` is deliberately not used: the runner inspects each container's exit
   code and `OOMKilled` state, then removes exactly its own containers (by
   the ID returned by `docker run -d`, falling back to the unique container
@@ -71,6 +80,19 @@ the local `docker` CLI through `ProcessBuilder`.
   limit, which is reported clearly and never as a compile error).
 - Compile errors keep `Main.java:<line>:` line numbers, have container paths
   removed, and are trimmed to 2,000 characters (head and tail kept).
+- **What runMs and the time limit each measure:** `runMs` is host wall-clock
+  around the whole run phase — the `docker run -d` CLI round trip, container
+  creation, status polling (50 ms granularity), exit-code/OOM/timing probes,
+  and joining the live log follower — so it always exceeds the container's
+  own lifetime. The time limit is enforced against the container's execution
+  window: the phase records a wall-clock deadline Instant when the phase
+  starts, and TIME_LIMIT is reported only when the container is still
+  running at that deadline, or its Docker FinishedAt is missing or after the
+  deadline Instant. A host-measured `runMs` slightly above the limit with a
+  container FinishedAt within the deadline is therefore a correct OK.
+  `WorkerPrototype` also exposes a `repeat-java-hello` mode that prints, per
+  run, the Docker-reported StartedAt and FinishedAt, the duration between
+  them, `runMs`, and the result.
 
 ## Samples
 

@@ -15,6 +15,8 @@ public record RunOutcome(
         long outputDrainedBytes,
         long outputRetainedBytes,
         String output,
-        String cleanupError
+        String cleanupError,
+        String startedAt,
+        String finishedAt
 ) {
 }

@@ -79,6 +79,10 @@ final class SandboxRunner {
 
     /** Duration for inspect/kill/rm commands; independent of phase deadlines. */
     private static final Duration DOCKER_CLEANUP_TIMEOUT = Duration.ofSeconds(60);
+    /** Extra budget for the live `docker logs -f` follower beyond the phase limit. */
+    private static final Duration LIVE_FOLLOW_MARGIN = Duration.ofSeconds(30);
+    /** How long the phase waits for the live follower to finish after the container exited. */
+    private static final Duration LIVE_JOIN_TIMEOUT = Duration.ofSeconds(20);
     /** Short, independent timeout for the final-state check at the deadline. */
     private static final Duration FINAL_STATE_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration DOCKER_LOGS_TIMEOUT = Duration.ofSeconds(15);
@@ -265,7 +269,9 @@ final class SandboxRunner {
                 sample.id(), sample.title(), sample.language(), result, exitCode,
                 Duration.ofNanos(System.nanoTime() - startedAt).toMillis(),
                 compileMs, runMs, oomKilled, exceptionClass,
-                outputTruncated, drained, retained, output, cleanupError);
+                outputTruncated, drained, retained, output, cleanupError,
+                runPhaseOutcome == null ? null : runPhaseOutcome.startedAt(),
+                runPhaseOutcome == null ? null : runPhaseOutcome.finishedAt());
     }
 
     // --- phases --------------------------------------------------------
@@ -285,12 +291,24 @@ final class SandboxRunner {
             return new PhaseOutcome(true,
                     "docker run failed (exit " + started.exitCode()
                             + (started.timedOut() ? ", timed out" : "") + "): " + started.stderr(),
-                    false, null, false, logs, target);
+                    false, null, false, logs, target, null, null);
         }
         String createdId = DockerCli.firstLine(started, "");
         if (!createdId.isBlank()) {
             target = createdId;
         }
+        final String followTarget = target;
+
+        // Live output counting: follow the container's output from the moment
+        // it exists, so the drained/truncated metrics reflect what the program
+        // actually wrote — json-file rotation can shrink or discard stored
+        // logs, but it cannot un-write bytes the follower already consumed.
+        // The follower ends when the container exits (or is killed at the
+        // deadline); the margin keeps it alive through our teardown calls.
+        java.util.concurrent.CompletableFuture<DockerCli.CmdResult> liveFollow =
+                java.util.concurrent.CompletableFuture.supplyAsync(() ->
+                        commandRunner.run(List.of("logs", "-f", followTarget),
+                                limit.plus(LIVE_FOLLOW_MARGIN)));
 
         boolean timedOut = awaitCompletion(target, limit, hostErrors);
 
@@ -300,14 +318,53 @@ final class SandboxRunner {
         boolean oomKilled = Boolean.parseBoolean(DockerCli.firstLine(commandRunner.run(
                 List.of("inspect", "-f", "{{.State.OOMKilled}}", target), DOCKER_CLEANUP_TIMEOUT), "false"));
 
-        logs = DockerCli.toLogsCapture(commandRunner.run(
-                List.of("logs", target), DOCKER_LOGS_TIMEOUT));
-        return new PhaseOutcome(false, null, timedOut, exitCode, oomKilled, logs, target);
+        String[] containerTimes = readContainerTimes(target, hostErrors);
+
+        DockerCli.CmdResult liveResult = null;
+        try {
+            liveResult = liveFollow.get(LIVE_JOIN_TIMEOUT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (RuntimeException | java.util.concurrent.ExecutionException
+                 | java.util.concurrent.TimeoutException | InterruptedException e) {
+            liveFollow.cancel(true);
+            hostErrors.append("live log follow failed: ").append(e).append('\n');
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        DockerCli.CmdResult outputResult = liveResult;
+        if (outputResult == null) {
+            // Fallback only when the live follower failed; this path is
+            // rotation-sensitive and is reported alongside the host error.
+            outputResult = commandRunner.run(List.of("logs", target), DOCKER_LOGS_TIMEOUT);
+        }
+        logs = DockerCli.toLogsCapture(outputResult);
+        return new PhaseOutcome(false, null, timedOut, exitCode, oomKilled, logs, target,
+                containerTimes[0], containerTimes[1]);
+    }
+
+    /** Reads StartedAt|FinishedAt for the timing report; blank values become null. */
+    private String[] readContainerTimes(String target, StringBuilder hostErrors) {
+        DockerCli.CmdResult probe = commandRunner.run(
+                List.of("inspect", "-f", "{{.State.StartedAt}}|{{.State.FinishedAt}}", target),
+                DOCKER_CLEANUP_TIMEOUT);
+        if (probe.exitCode() != 0 || probe.stdout().isBlank()) {
+            if (probe.exitCode() != 0) {
+                hostErrors.append("container time probe failed (exit ").append(probe.exitCode())
+                        .append(probe.timedOut() ? ", timed out" : "")
+                        .append("): ").append(probe.stderr()).append('\n');
+            }
+            return new String[]{null, null};
+        }
+        String[] parts = probe.stdout().split("\\|", -1);
+        String startedAt = parts.length > 0 && !parts[0].isBlank() ? parts[0].trim() : null;
+        String finishedAt = parts.length > 1 && !parts[1].isBlank() ? parts[1].trim() : null;
+        return new String[]{startedAt, finishedAt};
     }
 
     private record PhaseOutcome(boolean dockerRunFailed, String runFailureDetail,
                                  boolean timedOut, Integer exitCode, boolean oomKilled,
-                                 DockerCli.LogsCapture logs, String target) {
+                                 DockerCli.LogsCapture logs, String target,
+                                 String startedAt, String finishedAt) {
     }
 
     private List<String> javaCompileArgs(String container, String jobId, Path jobDir) {

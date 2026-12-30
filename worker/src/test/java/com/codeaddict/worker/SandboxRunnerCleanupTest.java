@@ -31,6 +31,7 @@ class SandboxRunnerCleanupTest {
             if (cmd.contains("{{.State.Status}}")) return ok("exited");
             if (cmd.contains("{{.State.ExitCode}}")) return ok("0");
             if (cmd.contains("{{.State.OOMKilled}}")) return ok("false");
+            if (cmd.contains("StartedAt")) return ok("started|finished");
             if (cmd.startsWith("logs ")) {
                 return new DockerCli.CmdResult(0, "A".repeat(70_000), "", false, true, 100_000);
             }
@@ -101,6 +102,7 @@ class SandboxRunnerCleanupTest {
             if (cmd.contains("{{.State.Status}}")) return ok("exited");
             if (cmd.contains("{{.State.ExitCode}}")) return ok("137");
             if (cmd.contains("{{.State.OOMKilled}}")) return ok("true");
+            if (cmd.contains("StartedAt")) return ok("started|finished");
             if (cmd.startsWith("logs ")) return ok("");
             if (cmd.startsWith("rm -f ")) {
                 removed.set(true);
@@ -131,6 +133,7 @@ class SandboxRunnerCleanupTest {
             if (cmd.contains("{{.State.Status}}")) return ok("exited");
             if (cmd.contains("{{.State.ExitCode}}")) return ok("1");
             if (cmd.contains("{{.State.OOMKilled}}")) return ok("false");
+            if (cmd.contains("StartedAt")) return ok("started|finished");
             if (cmd.startsWith("logs ")) return ok("ZeroDivisionError");
             if (cmd.startsWith("rm -f ")) {
                 removed.set(true);
@@ -159,6 +162,7 @@ class SandboxRunnerCleanupTest {
             if (cmd.contains("{{.State.Status}}")) return ok("exited");
             if (cmd.contains("{{.State.ExitCode}}")) return ok("0");
             if (cmd.contains("{{.State.OOMKilled}}")) return ok("false");
+            if (cmd.contains("StartedAt")) return ok("started|finished");
             if (cmd.startsWith("logs ")) return ok("hello output");
             if (cmd.startsWith("rm -f ")) return err("Error response from daemon: access denied");
             if (cmd.contains("{{.Id}}")) return ok("keep-id");
@@ -186,6 +190,7 @@ class SandboxRunnerCleanupTest {
             if (cmd.contains("{{.State.Status}}")) return ok("exited");
             if (cmd.contains("{{.State.ExitCode}}")) return ok("0");
             if (cmd.contains("{{.State.OOMKilled}}")) return ok("false");
+            if (cmd.contains("StartedAt")) return ok("started|finished");
             if (cmd.startsWith("logs ")) return ok("original output");
             if (cmd.startsWith("rm -f ")) throw new IllegalStateException("cleanup crashed");
             throw new AssertionError("unexpected command: " + cmd);
