@@ -14,6 +14,10 @@ public final class WorkerPrototype {
         Path sandboxRoot = Path.of("target", "sandbox");
         SandboxRunner runner = new SandboxRunner(sandboxRoot);
 
+        if (args.length > 0 && "verify-stdin-echo".equals(args[0])) {
+            verifyStdin(runner);
+            return;
+        }
         if (args.length > 0 && "repeat-java-hello".equals(args[0])) {
             int times = args.length > 1 ? Integer.parseInt(args[1]) : 10;
             repeatJavaHello(runner, times);
@@ -74,6 +78,67 @@ public final class WorkerPrototype {
                 "java-output-flood-100k", "java-output-flood-2m", "java-runtime-exception",
                 "java-network-access", "java-write-outside-tmp");
         System.out.println("expected non-ok samples: " + expectedNonOk);
+    }
+
+    /**
+     * Stdin verification mode: runs the stdin samples for real (Docker) and
+     * checks, per language, that the non-ASCII multi-line payload survives the
+     * echo byte-for-byte with no '?' replacement characters, that absent input
+     * yields an immediate EOF (no hang), that an unread ~1 MB input does not
+     * disturb the run, and that a fully read ~1 MB input reports exactly its
+     * UTF-8 byte count. Every check prints PASS or FAIL with evidence.
+     */
+    private static void verifyStdin(SandboxRunner runner) {
+        String payload = Samples.STDIN_PAYLOAD;
+        long payloadBytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        long largeBytes = Samples.STDIN_LARGE.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        int failures = 0;
+        System.out.println("stdin verification: payloadBytes=" + payloadBytes
+                + ", largeInputBytes=" + largeBytes
+                + ", cap=" + SandboxRunner.STDIN_MAX_UTF8_BYTES + " UTF-8 bytes");
+        failures += check(runner, "java-echo-stdin", "java echo payload exact-match",
+                o -> o.result().equals("OK") && o.output().contains(payload));
+        failures += check(runner, "java-echo-stdin", "java echo no replacement '?' chars",
+                o -> o.result().equals("OK") && !o.output().replace(payload, "").contains("?"));
+        failures += check(runner, "python-echo-stdin", "python echo payload exact-match",
+                o -> o.result().equals("OK") && o.output().contains(payload));
+        failures += check(runner, "python-echo-stdin", "python echo no replacement '?' chars",
+                o -> o.result().equals("OK") && !o.output().replace(payload, "").contains("?"));
+        failures += check(runner, "java-stdin-empty", "java absent-input immediate EOF",
+                o -> o.result().equals("OK") && o.output().contains("EOF-OK bytes=0"));
+        failures += check(runner, "python-stdin-empty", "python absent-input immediate EOF",
+                o -> o.result().equals("OK") && o.output().contains("EOF-OK bytes=0"));
+        failures += check(runner, "java-stdin-large-unread", "java unread 1 MB input stays OK",
+                o -> o.result().equals("OK") && o.output().contains("stdin ignored"));
+        failures += check(runner, "python-stdin-large-unread", "python unread 1 MB input stays OK",
+                o -> o.result().equals("OK") && o.output().contains("stdin ignored"));
+        failures += check(runner, "java-stdin-large-read", "java fully-read byte count matches",
+                o -> o.result().equals("OK")
+                        && o.output().contains("STDIN_BYTES=" + largeBytes));
+        failures += check(runner, "python-stdin-large-read", "python fully-read byte count matches",
+                o -> o.result().equals("OK")
+                        && o.output().contains("STDIN_BYTES=" + largeBytes));
+        System.out.println("stdin verification: " + (failures == 0 ? "all checks passed"
+                : failures + " checks FAILED"));
+    }
+
+    private static int check(SandboxRunner runner, String sampleId, String label,
+                             java.util.function.Predicate<RunOutcome> expectation) {
+        Sample sample = Samples.all().stream()
+                .filter(s -> s.id().equals(sampleId))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException(sampleId + " sample missing"));
+        RunOutcome outcome = runner.run(sample);
+        boolean pass = expectation.test(outcome);
+        System.out.println((pass ? "PASS " : "FAIL ") + label + " [" + sampleId + "]"
+                + " result=" + outcome.result()
+                + " outputRetained=" + outcome.outputRetainedBytes());
+        if (!pass) {
+            System.out.println("      evidence: "
+                    + outcome.output().substring(0, Math.min(400, outcome.output().length()))
+                            .replace('\n', ' '));
+        }
+        return pass ? 0 : 1;
     }
 
     private WorkerPrototype() {

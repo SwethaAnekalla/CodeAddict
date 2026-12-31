@@ -5,6 +5,12 @@ import java.util.List;
 /** Hard-coded sample catalogue for the prototype run. */
 public final class Samples {
 
+    /** Shared stdin payload: multi-line, non-ASCII (UTF-8), no '?' anywhere. */
+    static final String STDIN_PAYLOAD = "line one\nhéllo wörld — ünïcode ✓ ≠ ß\nlast line 3";
+
+    /** 1,000,000 ASCII bytes: large input, within the 1 MB UTF-8 cap. */
+    static final String STDIN_LARGE = "a".repeat(1_000_000);
+
     private Samples() {
     }
 
@@ -242,6 +248,100 @@ public final class Samples {
                             }
                         }
                         """
+                ),
+                // --- stdin samples (read-only input file per TDD 8.4) ---
+                new Sample(
+                        "java-echo-stdin",
+                        "Java echoes stdin bytes exactly (multi-line, non-ASCII UTF-8)",
+                        Language.JAVA,
+                        """
+                        public class Main {
+                            public static void main(String[] args) throws Exception {
+                                byte[] all = System.in.readAllBytes();
+                                System.out.write(all);
+                                System.out.flush();
+                            }
+                        }
+                        """,
+                        STDIN_PAYLOAD
+                ),
+                new Sample(
+                        "python-echo-stdin",
+                        "Python echoes stdin bytes exactly (multi-line, non-ASCII UTF-8)",
+                        """
+                        import sys
+                        data = sys.stdin.buffer.read()
+                        sys.stdout.buffer.write(data)
+                        sys.stdout.buffer.flush()
+                        """,
+                        STDIN_PAYLOAD
+                ),
+                new Sample(
+                        "java-stdin-empty",
+                        "Java reads stdin with no input file (immediate EOF, must not hang)",
+                        Language.JAVA,
+                        """
+                        public class Main {
+                            public static void main(String[] args) throws Exception {
+                                byte[] all = System.in.readAllBytes();
+                                System.out.println("EOF-OK bytes=" + all.length);
+                            }
+                        }
+                        """
+                ),
+                new Sample(
+                        "python-stdin-empty",
+                        "Python reads stdin with no input file (immediate EOF, must not hang)",
+                        """
+                        import sys
+                        data = sys.stdin.buffer.read()
+                        print('EOF-OK bytes=' + str(len(data)))
+                        """
+                ),
+                new Sample(
+                        "java-stdin-large-unread",
+                        "Java ignores ~1 MB of stdin entirely (must be OK, no hang)",
+                        Language.JAVA,
+                        """
+                        public class Main {
+                            public static void main(String[] args) {
+                                System.out.println("stdin ignored");
+                            }
+                        }
+                        """,
+                        STDIN_LARGE
+                ),
+                new Sample(
+                        "python-stdin-large-unread",
+                        "Python ignores ~1 MB of stdin entirely (must be OK, no hang)",
+                        """
+                        print('stdin ignored')
+                        """,
+                        STDIN_LARGE
+                ),
+                new Sample(
+                        "java-stdin-large-read",
+                        "Java reads ~1 MB of stdin fully and reports the byte count",
+                        Language.JAVA,
+                        """
+                        public class Main {
+                            public static void main(String[] args) throws Exception {
+                                byte[] all = System.in.readAllBytes();
+                                System.out.println("STDIN_BYTES=" + all.length);
+                            }
+                        }
+                        """,
+                        STDIN_LARGE
+                ),
+                new Sample(
+                        "python-stdin-large-read",
+                        "Python reads ~1 MB of stdin fully and reports the byte count",
+                        """
+                        import sys
+                        data = sys.stdin.buffer.read()
+                        print('STDIN_BYTES=' + str(len(data)))
+                        """,
+                        STDIN_LARGE
                 )
         );
     }

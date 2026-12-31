@@ -1,16 +1,16 @@
 package com.codeaddict.worker;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -178,6 +178,8 @@ class JavaExecutionTest {
         assertNull(outcome.exceptionClass());
         assertNull(outcome.startedAt(), "blank probe values must surface as null");
         assertNull(outcome.finishedAt(), "blank probe values must surface as null");
+        assertFalse(run.get(0).contains("/input.txt"),
+                "samples without stdin must not mount or redirect an input file: " + run.get(0));
     }
 
     @Test
@@ -375,6 +377,128 @@ class JavaExecutionTest {
         try (Stream<Path> entries = Files.list(sandboxRoot)) {
             assertTrue(entries.findAny().isEmpty(),
                     "per-job folder must be deleted in finally even after a crash");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // stdin delivery (read-only input file, fixed shell redirection)
+    // ------------------------------------------------------------------
+
+    @Test
+    void javaStdinAddsReadOnlyInputMountAndFixedShellRedirection() {
+        FakeDocker fake = new FakeDocker();
+        Sample echo = new Sample("java-echo-stdin", "Java echo", Language.JAVA,
+                "public class Main { public static void main(String[] a) {} }",
+                Samples.STDIN_PAYLOAD);
+        RunOutcome outcome = new SandboxRunner(sandboxRoot, fake).run(echo);
+
+        assertEquals(SandboxRunner.OK, outcome.result());
+        List<String> compile = compileCommand(fake);
+        List<String> run = runCommand(fake);
+        assertEquals(1, compile.size());
+        assertEquals(1, run.size());
+        assertTrue(compile.get(0).contains("javac -d /work/classes /work/code/Main.java"),
+                "compile command must stay exactly as it is: " + compile.get(0));
+        assertFalse(compile.get(0).contains("/input.txt"),
+                "the compile container must never see the input file: " + compile.get(0));
+        assertTrue(run.get(0).contains("sh -c exec java -Xmx192m -XX:+UseSerialGC -cp /work Main < /input.txt"),
+                "run command must be the fixed worker-built line: " + run.get(0));
+        assertTrue(run.get(0).contains(":/input.txt:ro"),
+                "input must arrive as a read-only file mount: " + run.get(0));
+        assertTrue(run.get(0).contains(":/work:ro"), run.get(0));
+        assertFalse(run.get(0).contains(Samples.STDIN_PAYLOAD),
+                "input bytes must never appear inside the shell command");
+    }
+
+    @Test
+    void pythonStdinAddsReadOnlyInputMountAndFixedShellRedirection() {
+        FakeDocker fake = new FakeDocker();
+        Sample echo = new Sample("python-echo-stdin", "Python echo",
+                "import sys\nsys.stdin.buffer.read()\n", Samples.STDIN_PAYLOAD);
+        RunOutcome outcome = new SandboxRunner(sandboxRoot, fake).run(echo);
+
+        assertEquals(SandboxRunner.OK, outcome.result());
+        List<String> run = fake.runCommands;
+        assertEquals(1, run.size());
+        assertTrue(run.get(0).contains("sh -c exec python /code/main.py < /input.txt"),
+                "python run command must be the fixed worker-built line: " + run.get(0));
+        assertTrue(run.get(0).contains(":/input.txt:ro"), run.get(0));
+        assertTrue(run.get(0).contains(":/code:ro"), run.get(0));
+        assertFalse(run.get(0).contains(Samples.STDIN_PAYLOAD));
+    }
+
+    @Test
+    void blankStdinBehavesLikeAbsentInput() {
+        FakeDocker fake = new FakeDocker();
+        Sample blank = new Sample("java-blank", "Blank stdin", Language.JAVA,
+                "public class Main { public static void main(String[] a) {} }", "   ");
+        RunOutcome outcome = new SandboxRunner(sandboxRoot, fake).run(blank);
+
+        assertEquals(SandboxRunner.OK, outcome.result());
+        List<String> run = runCommand(fake);
+        assertEquals(1, run.size());
+        assertFalse(run.get(0).contains("sh -c"), "no redirection without usable input: " + run.get(0));
+        assertFalse(run.get(0).contains("/input.txt"), run.get(0));
+        assertTrue(run.get(0).contains("java -Xmx192m -XX:+UseSerialGC -cp /work Main"),
+                "plain argv run command must stay intact: " + run.get(0));
+    }
+
+    @Test
+    void stdinOverOneMegabyteOfUtf8BytesIsSystemError() throws Exception {
+        FakeDocker fake = new FakeDocker();
+        // 600,000 'é' chars are 1,200,000 UTF-8 bytes: over the byte cap even
+        // though the character count is below 1,048,576.
+        Sample huge = new Sample("java-huge", "Huge stdin", Language.JAVA,
+                "public class Main { public static void main(String[] a) {} }",
+                "é".repeat(600_000));
+        RunOutcome outcome = new SandboxRunner(sandboxRoot, fake).run(huge);
+
+        assertEquals(SandboxRunner.SYSTEM_ERROR, outcome.result());
+        assertTrue(outcome.output().contains("1 MB"), outcome.output());
+        assertTrue(outcome.output().contains("1200000"), outcome.output());
+        assertEquals(0, fake.runCommands.size(),
+                "no container may start when stdin exceeds the byte cap");
+        try (java.util.stream.Stream<Path> entries = Files.list(sandboxRoot)) {
+            assertTrue(entries.findAny().isEmpty(), "job folder must be deleted");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // M-01: Java run-limit override, exact names, no real timing needed
+    // ------------------------------------------------------------------
+
+    @Test
+    void javaRunLimitHonoursOverridesAndFallsBackOnInvalidValues() {
+        assertEquals(500, SandboxRunner.javaRunTimeLimit("500", null).toMillis());
+        assertEquals(5_000, SandboxRunner.javaRunTimeLimit("5000", "1").toMillis());
+        assertEquals(2_500, SandboxRunner.javaRunTimeLimit(null, "2500").toMillis());
+        assertEquals(2_500, SandboxRunner.javaRunTimeLimit("abc", "2500").toMillis());
+        assertEquals(2_000, SandboxRunner.javaRunTimeLimit("-5", null).toMillis());
+        assertEquals(2_000, SandboxRunner.javaRunTimeLimit("  ", "abc").toMillis());
+        assertEquals(2_000, SandboxRunner.javaRunTimeLimit(null, null).toMillis());
+    }
+
+    @Test
+    void runPhaseEnforcesShorterSystemPropertyLimitWithoutRealDockerTiming() {
+        String previous = System.setProperty("codeaddict.java.timelimit.ms", "300");
+        try {
+            FakeDocker fake = new FakeDocker();
+            fake.runStatusRunning = true; // container never exits
+            long before = System.nanoTime();
+            RunOutcome outcome = new SandboxRunner(sandboxRoot, fake).run(javaSample());
+            long elapsedMs = java.time.Duration.ofNanos(System.nanoTime() - before).toMillis();
+
+            assertEquals(SandboxRunner.TIME_LIMIT, outcome.result());
+            assertTrue(fake.allCommands.stream().anyMatch(c -> c.startsWith("kill ")),
+                    "the over-limit container must be killed");
+            assertTrue(elapsedMs < 1_500,
+                    "phase must honour the 300 ms override, not the 2 s default; took " + elapsedMs + " ms");
+        } finally {
+            if (previous == null) {
+                System.clearProperty("codeaddict.java.timelimit.ms");
+            } else {
+                System.setProperty("codeaddict.java.timelimit.ms", previous);
+            }
         }
     }
 

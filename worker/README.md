@@ -78,8 +78,24 @@ the local `docker` CLI through `ProcessBuilder`.
   MEMORY_LIMIT), `OUTPUT_LIMIT`, and `SYSTEM_ERROR` (docker/compiler
   infrastructure failures, including a javac run that exceeds the 10 s compile
   limit, which is reported clearly and never as a compile error).
+- **Program input (TDD 8.4):** samples may carry optional stdin. The worker
+  writes it to a per-job `input.txt`, mounts it read-only into the run
+  container only at `/input.txt`, and redirects the program's stdin there via
+  a fixed, worker-built `sh -c` line (`exec java … -cp /work Main <
+  /input.txt` / `exec python /code/main.py < /input.txt`) — never by placing
+  input or student code inside the shell string. The input is capped at 1 MB
+  measured in UTF-8 bytes; over-cap input aborts as SYSTEM_ERROR before any
+  container starts. Null, blank, or absent input mounts and redirects
+  nothing, so programs that read stdin get an immediate EOF and never hang.
+  The input file disappears with the per-job folder in the runner's finally
+  block. Both languages run as uid 10001 and read the file through that
+  read-only mount with unchanged hardening flags. A backend-level 4 KB Run
+  input limit is a later concern.
 - Compile errors keep `Main.java:<line>:` line numbers, have container paths
   removed, and are trimmed to 2,000 characters (head and tail kept).
+- Follow-ups (deliberately out of scope here): extracting the exception
+  class for Python `RUNTIME_ERROR` results, and the backend's 4 KB Run-level
+  stdin limit.
 - **What runMs and the time limit each measure:** `runMs` is host wall-clock
   around the whole run phase — the `docker run -d` CLI round trip, container
   creation, status polling (50 ms granularity), exit-code/OOM/timing probes,
@@ -107,6 +123,13 @@ Java: `java-hello`, `java-compile-error` (COMPILE_ERROR with line number),
 `java-output-flood-2m` (OUTPUT_LIMIT, both exiting normally),
 `java-runtime-exception` (RUNTIME_ERROR with exception class),
 `java-network-access`, `java-write-outside-tmp` (real denial errors).
+
+Stdin samples (both languages): `*-echo-stdin` (exact multi-line,
+non-ASCII UTF-8 echo), `*-stdin-empty` (immediate EOF, no hang),
+`*-stdin-large-unread` (~1 MB input ignored), `*-stdin-large-read`
+(fully read; reports the exact UTF-8 byte count). Running the prototype
+with `-Dexec.args=verify-stdin-echo` executes and checks all of these
+against real Docker and prints PASS/FAIL per check.
 
 Each report line prints language, compile time (Java), run time, result,
 exit code, OOM flag, exception class when present, bytes drained vs. bytes

@@ -4,11 +4,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -86,6 +86,11 @@ final class SandboxRunner {
     /** Short, independent timeout for the final-state check at the deadline. */
     private static final Duration FINAL_STATE_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration DOCKER_LOGS_TIMEOUT = Duration.ofSeconds(15);
+    /** Optional program input is delivered as a read-only file (TDD 8.4). */
+    private static final String STDIN_MOUNT_PATH = "/input.txt";
+    /** Cap measured in UTF-8 bytes of the input text (1 MB); the backend's
+     * 4 KB Run-level limit is a later concern. */
+    static final int STDIN_MAX_UTF8_BYTES = 1024 * 1024;
     /** Image pulls can dwarf a sample run; docker run gets its own budget. */
     private static final Duration DOCKER_RUN_TIMEOUT = Duration.ofMinutes(10);
     private static final String CONTAINER_PREFIX = "codeaddict-worker-";
@@ -116,11 +121,26 @@ final class SandboxRunner {
 
     /** Java run limit: 2 s by default, configurable for this JVM only. */
     static Duration javaRunTimeLimit() {
-        long ms = parsePositive(System.getProperty("codeaddict.java.timelimit.ms"));
-        if (ms <= 0) {
-            ms = parsePositive(System.getenv("CODEADDICT_JAVA_TIME_LIMIT_MS"));
+        return javaRunTimeLimit(System.getProperty("codeaddict.java.timelimit.ms"),
+                System.getenv("CODEADDICT_JAVA_TIME_LIMIT_MS"));
+    }
+
+    /**
+     * Injectable form used by tests: explicit property and environment values
+     * in the exact names the runner reads. A positive property wins, then a
+     * positive environment value, then the 2 s default. Invalid, blank, or
+     * non-positive values fall through to the next source or the default.
+     */
+    static Duration javaRunTimeLimit(String propertyValue, String envValue) {
+        long fromProperty = parsePositive(propertyValue);
+        if (fromProperty > 0) {
+            return Duration.ofMillis(fromProperty);
         }
-        return ms > 0 ? Duration.ofMillis(ms) : JAVA_RUN_LIMIT_DEFAULT;
+        long fromEnv = parsePositive(envValue);
+        if (fromEnv > 0) {
+            return Duration.ofMillis(fromEnv);
+        }
+        return JAVA_RUN_LIMIT_DEFAULT;
     }
 
     private static long parsePositive(String raw) {
@@ -167,7 +187,22 @@ final class SandboxRunner {
             String sourceFile = java ? "Main.java" : "main.py";
             Files.writeString(codeDir.resolve(sourceFile), sample.sourceCode(), StandardCharsets.UTF_8);
 
-            if (java) {
+            // Optional program input: measured in UTF-8 bytes, written to a
+            // per-job file that only the run container sees, read-only. Blank
+            // or absent input means no file and no redirection: the program
+            // gets the container default and immediate EOF.
+            if (sample.hasStdin()) {
+                long stdinBytes = sample.stdin().getBytes(StandardCharsets.UTF_8).length;
+                if (stdinBytes > STDIN_MAX_UTF8_BYTES) {
+                    systemError = "stdin exceeds the 1 MB (1,048,576 UTF-8 byte) input cap: "
+                            + stdinBytes + " bytes";
+                } else {
+                    Files.writeString(jobDir.resolve("input.txt"), sample.stdin(),
+                            StandardCharsets.UTF_8);
+                }
+            }
+
+            if (java && systemError == null) {
                 Files.createDirectories(classesDir);
                 long compileStarted = System.nanoTime();
                 PhaseOutcome compileOutcome = runPhase(
@@ -198,7 +233,7 @@ final class SandboxRunner {
             if (systemError == null && compileErrorText == null) {
                 long runStarted = System.nanoTime();
                 runPhaseOutcome = runPhase(
-                        runArgs(sample, runContainerName, jobId, codeDir, classesDir),
+                        runArgs(sample, runContainerName, jobId, jobDir, codeDir, classesDir),
                         runContainerName,
                         java ? javaRunTimeLimit() : PYTHON_TIME_LIMIT,
                         hostErrors);
@@ -381,25 +416,55 @@ final class SandboxRunner {
         return args;
     }
 
-    private List<String> runArgs(Sample sample, String container, String jobId,
+    private List<String> runArgs(Sample sample, String container, String jobId, Path jobDir,
                                  Path codeDir, Path classesDir) {
         List<String> args = new ArrayList<>();
         args.add("run");
         args.add("-d");
         args.addAll(List.of("--name", container));
         addHardeningFlags(args, jobId);
+        Path inputFile = jobDir.resolve("input.txt");
+        boolean hasInput = Files.exists(inputFile);
         if (sample.language() == Language.JAVA) {
             args.addAll(List.of("--workdir", "/work"));
             args.addAll(List.of("-v", windowsFriendly(classesDir.toAbsolutePath()) + ":/work:ro"));
-            args.add(JAVA_IMAGE);
-            args.addAll(List.of("java", JAVA_HEAP_FLAG, "-XX:+UseSerialGC", "-cp", "/work", "Main"));
+            if (hasInput) {
+                args.addAll(List.of("-v", windowsFriendly(inputFile.toAbsolutePath())
+                        + ":" + STDIN_MOUNT_PATH + ":ro"));
+                args.add(JAVA_IMAGE);
+                // Fixed worker-built text: program identity and redirection
+                // only — never input or student code inside the shell string.
+                args.addAll(List.of("sh", "-c", stdinRedirectCommand(Language.JAVA)));
+            } else {
+                args.add(JAVA_IMAGE);
+                args.addAll(List.of("java", JAVA_HEAP_FLAG, "-XX:+UseSerialGC", "-cp", "/work", "Main"));
+            }
         } else {
             args.addAll(List.of("--workdir", "/code"));
             args.addAll(List.of("-v", windowsFriendly(codeDir.toAbsolutePath()) + ":/code:ro"));
-            args.add(PYTHON_IMAGE);
-            args.addAll(List.of("python", "/code/main.py"));
+            if (hasInput) {
+                args.addAll(List.of("-v", windowsFriendly(inputFile.toAbsolutePath())
+                        + ":" + STDIN_MOUNT_PATH + ":ro"));
+                args.add(PYTHON_IMAGE);
+                args.addAll(List.of("sh", "-c", stdinRedirectCommand(Language.PYTHON)));
+            } else {
+                args.add(PYTHON_IMAGE);
+                args.addAll(List.of("python", "/code/main.py"));
+            }
         }
         return args;
+    }
+
+    /**
+     * The exact argv the run phase already uses today, joined into a fixed
+     * shell line with the input redirection appended. Built only from worker
+     * constants; no input or student data is ever interpolated.
+     */
+    static String stdinRedirectCommand(Language language) {
+        List<String> argv = language == Language.JAVA
+                ? List.of("exec", "java", JAVA_HEAP_FLAG, "-XX:+UseSerialGC", "-cp", "/work", "Main")
+                : List.of("exec", "python", "/code/main.py");
+        return String.join(" ", argv) + " < " + STDIN_MOUNT_PATH;
     }
 
     private void addHardeningFlags(List<String> args, String jobId) {
