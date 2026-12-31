@@ -16,26 +16,50 @@ import java.util.concurrent.atomic.AtomicLong;
  * talks to this project's own containers (by name), never to the socket file
  * and never to any other container.
  *
- * Concurrency contract (PR review fix): every command drains stdout and
- * stderr concurrently on two reader threads so a full pipe can never block
- * the child process. Kept output is bounded by one thread-safe 64 KB pool
- * shared by both streams; a stream may use up to the whole pool minus a small
- * reserve kept for the other stream, and that reserve is returned to the pool
- * when the other stream reaches EOF. Bytes past the pool are read and
- * discarded. Every command runs with an explicit timeout; on timeout or
- * interruption the child is destroyed, its streams are closed, and the reader
- * threads are joined (then interrupted) before returning.
+ * <p>Concurrency contract: every command drains stdout and stderr
+ * concurrently on two reader threads so a full pipe can never block the child
+ * process. Kept output is bounded by one thread-safe 64 KB pool shared by both
+ * streams; a stream may use up to the whole pool minus a small reserve kept
+ * for the other stream until that other stream reaches EOF. Bytes past the
+ * pool are read and discarded. Every command runs with an explicit timeout;
+ * on timeout or interruption the child is destroyed, its streams are closed,
+ * and the reader threads are joined (then interrupted) before returning.
+ *
+ * <p>Beyond the shared pool, stderr always keeps a small tail buffer (the
+ * last {@link #STDERR_TAIL_BYTES} of stderr), so the real end of stderr —
+ * typically where an uncaught exception is reported — survives even when
+ * stdout has flooded the whole pool. Per-stream drained/retained counters
+ * feed reliable OUTPUT_LIMIT detection: truncation is concluded from bytes
+ * actually drained past the cap, never from the size of the stored log alone
+ * (docker log rotation can itself shrink what `docker logs` returns).
  */
 final class DockerCli {
 
     private static final String DOCKER = "docker";
     static final long DEFAULT_CAP_BYTES = 64L * 1024;
+    static final long STDERR_TAIL_BYTES = 8L * 1024;
 
     record CmdResult(int exitCode, String stdout, String stderr,
-                     boolean timedOut, boolean truncated, long drainedBytes) {
+                     boolean timedOut, boolean truncated, long drainedBytes,
+                     boolean stdoutTruncated, boolean stderrTruncated,
+                     long stdoutDrainedBytes, long stderrDrainedBytes,
+                     String stderrTail) {
+
+        /** Compatibility constructor used by tests and legacy call sites. */
+        CmdResult(int exitCode, String stdout, String stderr,
+                  boolean timedOut, boolean truncated, long drainedBytes) {
+            this(exitCode, stdout, stderr, timedOut, truncated, drainedBytes,
+                    truncated, false, drainedBytes, 0, stderr);
+        }
     }
 
-    record LogsCapture(String text, boolean truncated, long drainedBytes) {
+    record LogsCapture(String text, boolean truncated, long drainedBytes,
+                       long retainedBytes, boolean limitExceeded) {
+
+        LogsCapture(String text, boolean truncated, long drainedBytes) {
+            this(text, truncated, drainedBytes,
+                    text.getBytes(StandardCharsets.UTF_8).length, truncated);
+        }
     }
 
     private DockerCli() {
@@ -58,8 +82,10 @@ final class DockerCli {
     static CmdResult runCommand(List<String> args, Duration timeout, long capBytes) {
         Process process = null;
         AtomicBoolean truncated = new AtomicBoolean(false);
-        AtomicLong drained = new AtomicLong(0);
+        StreamStats stdoutStats = new StreamStats();
+        StreamStats stderrStats = new StreamStats();
         DualCap cap = new DualCap(capBytes);
+        TailBuffer stderrTail = new TailBuffer(STDERR_TAIL_BYTES);
         ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
         ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
 
@@ -67,12 +93,13 @@ final class DockerCli {
         Thread stderrReader = null;
         boolean timedOut = false;
         boolean interrupted = false;
+        boolean ioError = false;
         try {
             process = new ProcessBuilder(args).start();
             stdoutReader = reader("docker-cli-stdout", process.getInputStream(),
-                    stdoutBuf, cap, true, truncated, drained);
+                    stdoutBuf, cap, true, truncated, stdoutStats, null);
             stderrReader = reader("docker-cli-stderr", process.getErrorStream(),
-                    stderrBuf, cap, false, truncated, drained);
+                    stderrBuf, cap, false, truncated, stderrStats, stderrTail);
             stdoutReader.start();
             stderrReader.start();
 
@@ -84,6 +111,7 @@ final class DockerCli {
             interrupted = true;
             Thread.currentThread().interrupt();
         } catch (IOException e) {
+            ioError = true;
             truncated.set(true);
         } finally {
             if (timedOut || interrupted) {
@@ -116,13 +144,34 @@ final class DockerCli {
             stderrBuf.writeBytes(("docker command interrupted: "
                     + String.join(" ", args) + "\n").getBytes(StandardCharsets.UTF_8));
         }
+        if (ioError) {
+            stderrBuf.writeBytes(("docker command could not be started: "
+                    + String.join(" ", args) + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+
+        boolean stdoutTruncated = stdoutStats.isTruncated() || timedOut || interrupted || ioError;
+        boolean stderrTruncated = stderrStats.isTruncated() || timedOut || interrupted || ioError;
+
+        String stdoutText = stdoutBuf.toString(StandardCharsets.UTF_8).trim();
+        String stderrPrefix = stderrBuf.toString(StandardCharsets.UTF_8).trim();
+        String tailText = stderrTail.toString(StandardCharsets.UTF_8).trim();
+        String stderrText = stderrPrefix;
+        if (stderrTruncated && !tailText.isBlank() && !stderrPrefix.endsWith(tailText)) {
+            stderrText = stderrPrefix + "\n[... stderr truncated; tail kept ...]\n" + tailText;
+        }
+
         return new CmdResult(
                 exitCode,
-                stdoutBuf.toString(StandardCharsets.UTF_8).trim(),
-                stderrBuf.toString(StandardCharsets.UTF_8).trim(),
+                stdoutText,
+                stderrText,
                 timedOut,
                 truncated.get(),
-                drained.get()
+                stdoutStats.drained + stderrStats.drained,
+                stdoutTruncated,
+                stderrTruncated,
+                stdoutStats.drained,
+                stderrStats.drained,
+                tailText
         );
     }
 
@@ -136,28 +185,88 @@ final class DockerCli {
     static LogsCapture toLogsCapture(CmdResult result) {
         String combined = result.stdout() + result.stderr();
         boolean truncated = result.truncated() || result.timedOut();
+        long retained = combined.getBytes(StandardCharsets.UTF_8).length;
+        // Slack absorbs trimmed newlines/whitespace so a small, fully retained
+        // output is never mistaken for a cap overrun; a real flood exceeds the
+        // 64 KB cap by far more than this margin.
+        final long TRIM_SLACK_BYTES = 64;
+        boolean limitExceeded = truncated
+                || result.drainedBytes() > retained + TRIM_SLACK_BYTES;
         if (result.exitCode() != 0) {
             return new LogsCapture(
                     combined + "\n[docker logs failed (exit " + result.exitCode()
                             + (result.timedOut() ? ", timed out" : "") + "): " + result.stderr() + "]",
                     truncated,
-                    result.drainedBytes()
-            );
+                    result.drainedBytes(),
+                    retained,
+                    limitExceeded);
         }
-        return new LogsCapture(combined, truncated, result.drainedBytes());
+        return new LogsCapture(combined, truncated, result.drainedBytes(), retained, limitExceeded);
     }
 
     // --- helpers -------------------------------------------------------
 
     private record ReaderIO(InputStream stream, ByteArrayOutputStream buffer, DualCap cap,
-                            boolean stdout, AtomicBoolean truncated, AtomicLong drained) {
+                            boolean stdout, AtomicBoolean truncated, StreamStats stats,
+                            TailBuffer tail) {
+    }
+
+    private static final class StreamStats {
+        volatile long drained;
+        volatile long retained;
+
+        boolean isTruncated() {
+            return drained > retained;
+        }
+    }
+
+    /**
+     * Fixed-size ring buffer that always retains the newest bytes written to
+     * it, discarding the oldest. Used for stderr so the tail (where the JVM
+     * and Python print uncaught exceptions) is kept even when the shared
+     * output pool has been exhausted by a stdout flood.
+     */
+    static final class TailBuffer {
+        private final byte[] buf;
+        private int pos;
+        private boolean full;
+
+        TailBuffer(long capacityBytes) {
+            this.buf = new byte[(int) Math.max(1, capacityBytes)];
+        }
+
+        synchronized void append(byte[] chunk, int off, int len) {
+            for (int i = off; i < off + len; i++) {
+                buf[pos] = chunk[i];
+                pos = (pos + 1) % buf.length;
+                if (pos == 0) {
+                    full = true;
+                }
+            }
+            if (len >= buf.length) {
+                full = true;
+            }
+        }
+
+        synchronized String toString(java.nio.charset.Charset charset) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(buf.length);
+            if (full) {
+                out.write(buf, pos, buf.length - pos);
+            }
+            if (full) {
+                out.write(buf, 0, pos);
+            } else {
+                out.write(buf, 0, pos);
+            }
+            return out.toString(charset);
+        }
     }
 
     private static Thread reader(String name, InputStream stream, ByteArrayOutputStream buffer,
                                  DualCap cap, boolean stdout, AtomicBoolean truncated,
-                                 AtomicLong drained) {
+                                 StreamStats stats, TailBuffer tail) {
         Thread thread = new Thread(
-                () -> drainLoop(new ReaderIO(stream, buffer, cap, stdout, truncated, drained)),
+                () -> drainLoop(new ReaderIO(stream, buffer, cap, stdout, truncated, stats, tail)),
                 name);
         thread.setDaemon(true);
         return thread;
@@ -171,7 +280,7 @@ final class DockerCli {
                 if (read == 0) {
                     continue;
                 }
-                io.drained().addAndGet(read);
+                io.stats().drained += read;
                 int allowed = io.stdout() ? io.cap().takeStdout(read) : io.cap().takeStderr(read);
                 if (allowed < read) {
                     io.truncated().set(true); // keep reading and discarding so pipes never fill
@@ -181,10 +290,14 @@ final class DockerCli {
                         io.buffer().write(chunk, 0, allowed);
                     }
                 }
+                if (io.tail() != null) {
+                    io.tail().append(chunk, 0, read);
+                }
             }
         } catch (IOException ignored) {
             // stream closed or process destroyed; stop draining
         } finally {
+            io.stats().retained = io.buffer().size();
             if (io.stdout()) {
                 io.cap().markStdoutDone();
             } else {
@@ -204,13 +317,13 @@ final class DockerCli {
     private static final class DualCap {
         private static final long RESERVE_BYTES = 4L * 1024;
 
-        private final AtomicLong pool;
+        private final AtomicLong pool = new AtomicLong();
         private final long reserve;
         private final AtomicBoolean stdoutDone = new AtomicBoolean(false);
 
         DualCap(long capBytes) {
             long cap = Math.max(2, capBytes);
-            this.pool = new AtomicLong(cap);
+            this.pool.set(cap);
             this.reserve = Math.min(RESERVE_BYTES, cap / 4);
         }
 

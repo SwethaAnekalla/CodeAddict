@@ -68,6 +68,26 @@ class WorkerCliDrainTest {
                 "draining must continue past the cap; drained=" + result.drainedBytes());
     }
 
+    @Test
+    @Timeout(value = 20, threadMode = ThreadMode.SEPARATE_THREAD)
+    void stderrTailSurvivesStdoutFlood() {
+        String classpath = System.getProperty("java.class.path");
+        String javaBin = ProcessHandle.current().info().command().orElse("java");
+        List<String> cmd = List.of(javaBin, "-cp", classpath,
+                "com.codeaddict.worker.testsupport.StdoutFloodThenStderrMain");
+
+        DockerCli.CmdResult result = DockerCli.runCommand(cmd, Duration.ofSeconds(15), CAP_BYTES);
+
+        assertEquals(0, result.exitCode(), "helper must exit 0; stderr tail: " + tail(result.stderr()));
+        assertTrue(result.stdoutTruncated(), "stdout flood past the cap must be flagged per stream");
+        assertTrue(result.stderrTail().contains("LATE-STDERR-MARKER")
+                        || result.stderr().contains("LATE-STDERR-MARKER"),
+                "the end of stderr (late exception report) must survive a stdout flood;"
+                        + " tail was: " + tail(result.stderrTail()));
+        assertTrue(result.stderrTail().contains("java.lang.ArithmeticException"),
+                "stderr tail must keep the exception line: " + tail(result.stderrTail()));
+    }
+
     private static String tail(String text) {
         if (text == null || text.isBlank()) {
             return "<empty>";
