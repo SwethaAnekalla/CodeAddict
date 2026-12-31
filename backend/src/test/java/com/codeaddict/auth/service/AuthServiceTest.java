@@ -243,7 +243,7 @@ class AuthServiceTest {
 
         clock.advance(Duration.ofSeconds(1));
         when(jwtService.generateToken(user.getId(), user.getEmail(), "STUDENT")).thenReturn("signed.jwt.token");
-        when(jwtService.getExpirationMs()).thenReturn(3600000L);
+        when(jwtService.getExpirationMs()).thenReturn(7200000L);
         AuthResult unlocked = authService.login(loginRequest("Passw0rd123"));
         assertThat(unlocked.user()).isInstanceOf(UserResponse.class);
         assertThat(unlocked.token()).isEqualTo("signed.jwt.token");
@@ -282,7 +282,7 @@ class AuthServiceTest {
         when(passwordEncoder.matches("WrongPass123", USER_HASH)).thenReturn(false);
         when(passwordEncoder.matches("Passw0rd123", USER_HASH)).thenReturn(true);
         when(jwtService.generateToken(user.getId(), user.getEmail(), "STUDENT")).thenReturn("jwt.value");
-        when(jwtService.getExpirationMs()).thenReturn(3600000L);
+        when(jwtService.getExpirationMs()).thenReturn(7200000L);
 
         authService.login(loginRequest("WrongPass123"));
         authService.login(loginRequest("WrongPass123"));

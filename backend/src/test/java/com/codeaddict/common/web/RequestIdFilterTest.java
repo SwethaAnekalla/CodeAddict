@@ -53,12 +53,12 @@ class RequestIdFilterTest {
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         ApiErrorResponse.write(request, response, new ObjectMapper(), HttpStatus.UNAUTHORIZED,
-                "AUTHENTICATION_REQUIRED", "Authentication required", null);
+                "UNAUTHENTICATED", "Authentication required", null);
 
         String requestId = response.getHeader(ApiErrorResponse.HEADER_NAME);
         assertThat(requestId).matches("req_[0-9a-f]{32}");
         assertThat(response.getContentAsString())
                 .contains("\"request_id\":\"" + requestId + "\"")
-                .contains("\"code\":\"AUTHENTICATION_REQUIRED\"");
+                .contains("\"code\":\"UNAUTHENTICATED\"");
     }
 }

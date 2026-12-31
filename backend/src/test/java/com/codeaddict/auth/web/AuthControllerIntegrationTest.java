@@ -12,6 +12,7 @@ import com.codeaddict.auth.security.JwtAuthenticationFilter;
 import com.codeaddict.auth.security.JwtCookieService;
 import com.codeaddict.auth.security.RateLimitFilter;
 import com.codeaddict.auth.service.IpRateLimiter;
+import com.codeaddict.auth.service.JwtService;
 import com.codeaddict.common.util.MutableClock;
 import com.codeaddict.common.web.ApiErrorResponse;
 import com.codeaddict.user.domain.User;
@@ -72,7 +73,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
         "admin.password=",
         "admin.name=",
         "jwt.secret=test-secret-key-at-least-32-chars-long",
-        "jwt.expiration-ms=3600000"
+        "jwt.expiration-ms=7200000"
 })
 @AutoConfigureMockMvc
 @Testcontainers
@@ -100,6 +101,9 @@ class AuthControllerIntegrationTest {
 
     @Autowired
     private IpRateLimiter rateLimiter;
+
+    @Autowired
+    private JwtService jwtService;
 
     @Autowired
     private MutableClock testClock;
@@ -135,7 +139,7 @@ class AuthControllerIntegrationTest {
         assertThat(result.getResponse().getHeaders(HttpHeaders.SET_COOKIE))
                 .noneMatch(header -> header.startsWith(JwtCookieService.COOKIE_NAME + "="));
         assertErrorEnvelope(mockMvc.perform(get("/api/v1/auth/me"))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
 
         User saved = userRepository.findByEmail(email).orElseThrow();
         assertThat(saved.getPasswordHash()).isNotEqualTo("Passw0rd123");
@@ -228,7 +232,7 @@ class AuthControllerIntegrationTest {
                 .andReturn();
 
         String setCookie = jwtSetCookie(result);
-        assertThat(setCookie).contains("HttpOnly").contains("SameSite=Lax").contains("Max-Age=3600");
+        assertThat(setCookie).contains("HttpOnly").contains("SameSite=Lax").contains("Max-Age=7200");
 
         mockMvc.perform(get("/api/v1/auth/me").cookie(new Cookie(JwtCookieService.COOKIE_NAME, cookieValue(setCookie))))
                 .andExpect(status().isOk())
@@ -288,15 +292,15 @@ class AuthControllerIntegrationTest {
         String token = loginAndGetCookie(email, "Passw0rd123");
 
         assertErrorEnvelope(mockMvc.perform(get("/api/v1/auth/me"))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
 
         assertErrorEnvelope(mockMvc.perform(get("/api/v1/auth/me")
                         .cookie(new Cookie(JwtCookieService.COOKIE_NAME, "not-a-token")))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
 
         assertErrorEnvelope(mockMvc.perform(get("/api/v1/auth/me")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
     }
 
     @Test
@@ -311,7 +315,7 @@ class AuthControllerIntegrationTest {
 
         assertErrorEnvelope(mockMvc.perform(get("/api/v1/auth/me")
                         .cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
     }
 
     @Test
@@ -319,6 +323,8 @@ class AuthControllerIntegrationTest {
         String email = uniqueEmail("logout");
         register(email, "Passw0rd123");
         String token = loginAndGetCookie(email, "Passw0rd123");
+        assertThat(jwtService.parseAndValidate(token).getExpiration().toInstant())
+                .isEqualTo(jwtService.parseAndValidate(token).getIssuedAt().toInstant().plus(Duration.ofHours(2)));
 
         MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/logout"), csrf())
                         .cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
@@ -327,9 +333,100 @@ class AuthControllerIntegrationTest {
 
         String setCookie = jwtSetCookie(result);
         assertThat(setCookie).contains("Max-Age=0").contains("HttpOnly").contains("SameSite=Lax");
+        assertThat(result.getResponse().getContentAsString()).isEmpty();
 
         assertErrorEnvelope(mockMvc.perform(get("/api/v1/auth/me"))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
+    }
+
+    @Test
+    void loginSetsJwtCookieLifetimeMatchingTwoHourJwtExpiration() throws Exception {
+        String email = uniqueEmail("cookie.lifetime");
+        register(email, "Passw0rd123");
+        String body = """
+                {"email":"%s","password":"Passw0rd123"}
+                """.formatted(email);
+
+        MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/login"), csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk())
+                .andReturn();
+        String setCookie = jwtSetCookie(result);
+        String token = cookieValue(setCookie);
+        assertThat(setCookie).contains("Max-Age=7200", "HttpOnly", "SameSite=Lax");
+        assertThat(Duration.between(
+                jwtService.parseAndValidate(token).getIssuedAt().toInstant(),
+                jwtService.parseAndValidate(token).getExpiration().toInstant()))
+                .isEqualTo(Duration.ofHours(2));
+        assertThat(jwtService.getExpirationMs()).isEqualTo(Duration.ofHours(2).toMillis());
+    }
+
+    @Test
+    void logoutWithoutAuthenticationReturns401Unauthenticated() throws Exception {
+        MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/logout"), csrf()))
+                .andExpect(status().isUnauthorized())
+                .andReturn();
+
+        assertErrorEnvelope(result, "UNAUTHENTICATED");
+        assertThat(result.getResponse().getHeaders(HttpHeaders.SET_COOKIE))
+                .noneMatch(header -> header.startsWith(JwtCookieService.COOKIE_NAME + "="));
+    }
+
+    @Test
+    void logoutWithInvalidJwtReturns401Unauthenticated() throws Exception {
+        MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/logout"), csrf())
+                        .cookie(new Cookie(JwtCookieService.COOKIE_NAME, "not-a-token")))
+                .andExpect(status().isUnauthorized())
+                .andReturn();
+
+        assertErrorEnvelope(result, "UNAUTHENTICATED");
+    }
+
+    @Test
+    void logoutWithExpiredJwtReturns401Unauthenticated() throws Exception {
+        String email = uniqueEmail("logout.expired");
+        register(email, "Passw0rd123");
+        String token = loginAndGetCookie(email, "Passw0rd123");
+
+        testClock.advance(Duration.ofHours(2).plusSeconds(1));
+
+        MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/logout"), csrf())
+                        .cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
+                .andExpect(status().isUnauthorized())
+                .andReturn();
+
+        assertErrorEnvelope(result, "UNAUTHENTICATED");
+    }
+
+    @Test
+    void logoutWithDeactivatedUserReturns401Unauthenticated() throws Exception {
+        String email = uniqueEmail("logout.deactivated");
+        register(email, "Passw0rd123");
+        String token = loginAndGetCookie(email, "Passw0rd123");
+        User user = userRepository.findByEmail(email).orElseThrow();
+        user.setStatus(UserStatus.DEACTIVATED);
+        userRepository.saveAndFlush(user);
+
+        MvcResult result = mockMvc.perform(withCsrf(post("/api/v1/auth/logout"), csrf())
+                        .cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
+                .andExpect(status().isUnauthorized())
+                .andReturn();
+
+        assertErrorEnvelope(result, "UNAUTHENTICATED");
+    }
+
+    @Test
+    void logoutWithValidSessionRequiresCsrfToken() throws Exception {
+        String email = uniqueEmail("logout.csrf");
+        register(email, "Passw0rd123");
+        String token = loginAndGetCookie(email, "Passw0rd123");
+
+        MvcResult result = mockMvc.perform(post("/api/v1/auth/logout")
+                        .cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
+                .andExpect(status().isForbidden())
+                .andReturn();
+
+        assertErrorEnvelope(result, "CSRF_FAILED");
     }
 
     @Test
@@ -488,7 +585,7 @@ class AuthControllerIntegrationTest {
                 .andExpect(status().isUnauthorized())
                 .andReturn();
 
-        JsonNode error = assertErrorEnvelope(result, "AUTHENTICATION_REQUIRED");
+        JsonNode error = assertErrorEnvelope(result, "UNAUTHENTICATED");
         assertThat(error.get("request_id").asText()).isNotEqualTo("client-supplied-id");
     }
 
@@ -1246,7 +1343,7 @@ class AuthControllerIntegrationTest {
         assertErrorEnvelope(mockMvc.perform(withCsrf(post("/api/auth/login"), csrf)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"" + email + "\",\"password\":\"Passw0rd123\"}"))
-                .andExpect(status().isUnauthorized()).andReturn(), "AUTHENTICATION_REQUIRED");
+                .andExpect(status().isUnauthorized()).andReturn(), "UNAUTHENTICATED");
 
         mockMvc.perform(withCsrf(post("/api/v1/auth/logout"), csrf).cookie(jwtCookie))
                 .andExpect(status().isNoContent());
@@ -1388,7 +1485,7 @@ class AuthControllerIntegrationTest {
     }
 
     @Test
-    void expiredJwtCookieOnMeReturns401AuthenticationRequiredThroughHttpChain() throws Exception {
+    void expiredJwtCookieOnMeReturns401UnauthenticatedThroughHttpChain() throws Exception {
         String email = uniqueEmail("expired.cookie");
         String password = "Passw0rd123";
         register(email, password);
@@ -1397,13 +1494,13 @@ class AuthControllerIntegrationTest {
         mockMvc.perform(get("/api/v1/auth/me").cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
                 .andExpect(status().isOk());
 
-        testClock.advance(Duration.ofMinutes(61));
+        testClock.advance(Duration.ofHours(2).plusSeconds(1));
 
         MvcResult expired = mockMvc.perform(get("/api/v1/auth/me")
                         .cookie(new Cookie(JwtCookieService.COOKIE_NAME, token)))
                 .andExpect(status().isUnauthorized())
                 .andReturn();
-        assertErrorEnvelope(expired, "AUTHENTICATION_REQUIRED");
+        assertErrorEnvelope(expired, "UNAUTHENTICATED");
     }
 
     @Test

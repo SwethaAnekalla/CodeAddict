@@ -39,7 +39,7 @@ admin:
 
 jwt:
   secret: ${JWT_SECRET:}
-  expiration-ms: ${JWT_EXPIRATION_MS:3600000}
+  expiration-ms: ${JWT_EXPIRATION_MS:7200000}
 
 app:
   cookie:

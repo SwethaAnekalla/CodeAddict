@@ -29,7 +29,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
         "admin.password=",
         "admin.name=",
         "jwt.secret=test-secret-key-at-least-32-chars-long",
-        "jwt.expiration-ms=3600000",
+        "jwt.expiration-ms=7200000",
         "app.lockout.max-attempts=5",
         "app.lockout.window=10m",
         "app.lockout.duration=15m",

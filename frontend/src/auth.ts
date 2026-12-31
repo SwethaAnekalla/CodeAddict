@@ -1,4 +1,5 @@
 ﻿const API_BASE_PATH = '/api/v1';
+const UNAUTHENTICATED_CODE = 'UNAUTHENTICATED';
 
 export type User = {
   id: number;
@@ -121,12 +122,20 @@ async function request<T>(path: string, method: string, body?: unknown): Promise
     credentials: 'include',
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  if (
-    res.status === 401 &&
-    !path.startsWith(`${API_BASE_PATH}/auth/login`) &&
-    !path.startsWith(`${API_BASE_PATH}/auth/csrf`)
-  ) {
-    notifyUnauthorized();
+  if (res.status === 401 && !path.startsWith(`${API_BASE_PATH}/auth/logout`)) {
+    let errorCode: string | undefined;
+    try {
+      errorCode = (JSON.parse(await res.clone().text()) as ApiError).error?.code;
+    } catch {
+      errorCode = undefined;
+    }
+    if (
+      (errorCode === undefined || errorCode === UNAUTHENTICATED_CODE) &&
+      !path.startsWith(`${API_BASE_PATH}/auth/login`) &&
+      !path.startsWith(`${API_BASE_PATH}/auth/csrf`)
+    ) {
+      notifyUnauthorized();
+    }
   }
   return parseResponse<T>(res);
 }
@@ -149,5 +158,12 @@ export async function me(): Promise<User> {
 }
 
 export async function logout(): Promise<void> {
-  await request<void>(`${API_BASE_PATH}/auth/logout`, 'POST');
+  try {
+    await request<void>(`${API_BASE_PATH}/auth/logout`, 'POST');
+  } catch (err) {
+    if ((err as AuthError | null | undefined)?.status === 401) {
+      return;
+    }
+    throw err;
+  }
 }

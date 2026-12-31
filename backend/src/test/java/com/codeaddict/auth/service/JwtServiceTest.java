@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 class JwtServiceTest {
 
     private static final Instant START = Instant.parse("2026-01-01T12:00:00Z");
+    private static final long TWO_HOURS_MS = Duration.ofHours(2).toMillis();
 
     private JwtProperties properties(String secret, long expirationMs) {
         JwtProperties properties = new JwtProperties();
@@ -33,7 +34,7 @@ class JwtServiceTest {
     void generatesAndParsesTokenWithExpectedClaims() {
         MutableClock clock = new MutableClock(START);
         JwtService jwtService = new JwtService(
-                properties("test-secret-key-at-least-32-chars-long", 3600000L), clock);
+                properties("test-secret-key-at-least-32-chars-long", TWO_HOURS_MS), clock);
 
         String token = jwtService.generateToken(42L, "user@example.com", "STUDENT");
         Claims claims = jwtService.parseAndValidate(token);
@@ -42,15 +43,18 @@ class JwtServiceTest {
         assertThat(claims.get("email", String.class)).isEqualTo("user@example.com");
         assertThat(claims.get("role", String.class)).isEqualTo("STUDENT");
         assertThat(claims.getIssuedAt()).isEqualTo(Date.from(START));
-        assertThat(claims.getExpiration()).isEqualTo(Date.from(START.plusMillis(3600000L)));
-        assertThat(jwtService.getExpirationMs()).isEqualTo(3600000L);
+        assertThat(claims.getExpiration()).isEqualTo(Date.from(START.plusMillis(TWO_HOURS_MS)));
+        assertThat(Duration.between(claims.getIssuedAt().toInstant(), claims.getExpiration().toInstant()))
+                .isEqualTo(Duration.ofHours(2));
+        assertThat(jwtService.getExpirationMs()).isEqualTo(TWO_HOURS_MS);
+        assertThat(new JwtProperties().getExpirationMs()).isEqualTo(TWO_HOURS_MS);
     }
 
     @Test
     void usesInjectedClockForIssuedAtAndExpiration() {
         MutableClock clock = new MutableClock(START);
         JwtService jwtService = new JwtService(
-                properties("test-secret-key-at-least-32-chars-long", 3600000L), clock);
+                properties("test-secret-key-at-least-32-chars-long", TWO_HOURS_MS), clock);
 
         clock.advance(Duration.ofMinutes(15));
         String token = jwtService.generateToken(7L, "clock@example.com", "ADMIN");
@@ -58,7 +62,7 @@ class JwtServiceTest {
 
         assertThat(claims.getIssuedAt()).isEqualTo(Date.from(START.plus(Duration.ofMinutes(15))));
         assertThat(claims.getExpiration())
-                .isEqualTo(Date.from(START.plus(Duration.ofMinutes(15)).plusMillis(3600000L)));
+                .isEqualTo(Date.from(START.plus(Duration.ofMinutes(15)).plusMillis(TWO_HOURS_MS)));
     }
 
     @Test
@@ -78,7 +82,7 @@ class JwtServiceTest {
     @Test
     void rejectsTamperedPayload() {
         JwtService jwtService = new JwtService(
-                properties("test-secret-key-at-least-32-chars-long", 3600000L), new MutableClock(START));
+                properties("test-secret-key-at-least-32-chars-long", TWO_HOURS_MS), new MutableClock(START));
         String token = jwtService.generateToken(42L, "user@example.com", "STUDENT");
         String[] parts = token.split("\\.");
         String tampered = parts[0] + "." + Base64.getUrlEncoder().withoutPadding()
@@ -90,9 +94,9 @@ class JwtServiceTest {
     @Test
     void rejectsTokenSignedWithDifferentSecret() {
         JwtService first = new JwtService(
-                properties("first-secret-key-at-least-32-chars-long-1", 3600000L), new MutableClock(START));
+                properties("first-secret-key-at-least-32-chars-long-1", TWO_HOURS_MS), new MutableClock(START));
         JwtService second = new JwtService(
-                properties("second-secret-key-at-least-32-chars-long-2", 3600000L), new MutableClock(START));
+                properties("second-secret-key-at-least-32-chars-long-2", TWO_HOURS_MS), new MutableClock(START));
 
         String token = first.generateToken(1L, "user@example.com", "STUDENT");
         assertThatThrownBy(() -> second.parseAndValidate(token)).isInstanceOf(JwtException.class);
@@ -103,7 +107,7 @@ class JwtServiceTest {
         for (int length : new int[]{32, 40, 48, 64}) {
             String secret = "k".repeat(length);
             JwtService jwtService = new JwtService(
-                    properties(secret, 3600000L), new MutableClock(START));
+                    properties(secret, TWO_HOURS_MS), new MutableClock(START));
 
             String token = jwtService.generateToken(42L, "alg@example.com", "STUDENT");
             String headerJson = new String(
@@ -121,7 +125,7 @@ class JwtServiceTest {
     void rejectsHs384TokenEvenWhenSignatureIsValidForKey() {
         String secret = "s".repeat(48);
         MutableClock clock = new MutableClock(START);
-        JwtService jwtService = new JwtService(properties(secret, 3600000L), clock);
+        JwtService jwtService = new JwtService(properties(secret, TWO_HOURS_MS), clock);
         SecretKey key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
 
         String token = Jwts.builder()
@@ -142,7 +146,7 @@ class JwtServiceTest {
     void rejectsHs512TokenEvenWhenSignatureIsValidForKey() {
         String secret = "s".repeat(64);
         MutableClock clock = new MutableClock(START);
-        JwtService jwtService = new JwtService(properties(secret, 3600000L), clock);
+        JwtService jwtService = new JwtService(properties(secret, TWO_HOURS_MS), clock);
         SecretKey key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
 
         String token = Jwts.builder()
@@ -160,7 +164,7 @@ class JwtServiceTest {
     @Test
     void rejectsShortSecretAtConstruction() {
         assertThatThrownBy(() -> new JwtService(
-                properties("too-short", 3600000L), new MutableClock(START)))
+                properties("too-short", TWO_HOURS_MS), new MutableClock(START)))
                 .isInstanceOf(IllegalStateException.class);
     }
 
@@ -174,7 +178,7 @@ class JwtServiceTest {
     @Test
     void rejectsBlankToken() {
         JwtService jwtService = new JwtService(
-                properties("test-secret-key-at-least-32-chars-long", 3600000L), new MutableClock(START));
+                properties("test-secret-key-at-least-32-chars-long", TWO_HOURS_MS), new MutableClock(START));
         assertThatThrownBy(() -> jwtService.parseAndValidate("   "))
                 .isInstanceOfAny(JwtException.class, IllegalArgumentException.class);
     }

@@ -63,6 +63,13 @@ public class AuthController {
         return ResponseEntity.ok(authService.getCurrentUser(user.getId()));
     }
 
+    @PostMapping("/logout")
+    public ResponseEntity<Void> logout(HttpServletRequest servletRequest,
+                                       HttpServletResponse servletResponse) {
+        jwtCookieService.clearCookie(servletRequest, servletResponse);
+        return ResponseEntity.noContent().build();
+    }
+
     @GetMapping("/csrf")
     public ResponseEntity<Map<String, String>> csrf(CsrfToken csrfToken) {
         return ResponseEntity.ok(Map.of("csrfToken", csrfToken.getToken()));

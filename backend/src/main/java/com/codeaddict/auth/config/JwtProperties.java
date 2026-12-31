@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public class JwtProperties {
 
     private String secret = "";
-    private long expirationMs = 3600000L;
+    private long expirationMs = 7200000L;
 
     public String getSecret() {
         return secret;

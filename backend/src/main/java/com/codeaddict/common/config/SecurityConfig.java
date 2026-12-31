@@ -12,7 +12,6 @@ import com.codeaddict.auth.web.AuthController;
 import com.codeaddict.common.web.ApiErrorResponse;
 import com.codeaddict.user.persistence.UserRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.servlet.http.HttpServletResponse;
 import java.util.List;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -97,7 +96,6 @@ public class SecurityConfig {
     SecurityFilterChain securityFilterChain(HttpSecurity http,
                                             JwtAuthenticationFilter jwtAuthenticationFilter,
                                             RateLimitFilter rateLimitFilter,
-                                            JwtCookieService jwtCookieService,
                                             CorsConfigurationSource corsConfigurationSource,
                                             CsrfTokenRepository csrfTokenRepository,
                                             ObjectMapper objectMapper) throws Exception {
@@ -106,25 +104,19 @@ public class SecurityConfig {
                 .cors(cors -> cors.configurationSource(corsConfigurationSource))
                 .httpBasic(basic -> basic.disable())
                 .formLogin(form -> form.disable())
-                .logout(logout -> logout
-                        .logoutUrl(AuthController.BASE_PATH + "/logout")
-                        .logoutSuccessHandler((request, response, authentication) -> {
-                            jwtCookieService.clearCookie(request, response);
-                            response.setStatus(HttpServletResponse.SC_NO_CONTENT);
-                        }))
+                .logout(logout -> logout.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/actuator/health",
                                 AuthController.BASE_PATH + "/csrf",
                                 AuthController.BASE_PATH + "/register",
-                                AuthController.BASE_PATH + "/login",
-                                AuthController.BASE_PATH + "/logout").permitAll()
+                                AuthController.BASE_PATH + "/login").permitAll()
                         .anyRequest().authenticated())
                 .exceptionHandling(ex -> ex
                         .authenticationEntryPoint((request, response, authException) ->
                                 ApiErrorResponse.write(request, response, objectMapper,
-                                        HttpStatus.UNAUTHORIZED, "AUTHENTICATION_REQUIRED",
+                                        HttpStatus.UNAUTHORIZED, "UNAUTHENTICATED",
                                         "Authentication required", null))
                         .accessDeniedHandler((request, response, accessDeniedException) -> {
                             boolean csrf = accessDeniedException instanceof CsrfException;

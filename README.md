@@ -86,14 +86,14 @@ unauthenticated request without a CSRF token is rejected by security before any 
 | `GET` | `/api/v1/auth/csrf` | Public | Returns `{ "csrfToken": ... }` and sets the non-HttpOnly `XSRF-TOKEN` cookie |
 | `POST` | `/api/v1/auth/register` | Public; CSRF required | Registers a new account; 5/IP/hour rate limit |
 | `POST` | `/api/v1/auth/login` | Public; CSRF required | Verifies credentials; 20/IP/min rate limit; account lockout |
-| `POST` | `/api/v1/auth/logout` | CSRF required (endpoint itself is `permitAll`) | Clears JWT cookie and returns 204 No Content |
-| `GET` | `/api/v1/auth/me` | Authenticated (JWT session cookie) | Returns current user profile; unauthenticated gets 401 `AUTHENTICATION_REQUIRED` |
+| `POST` | `/api/v1/auth/logout` | Authenticated (JWT session cookie); CSRF required | Clears JWT cookie and returns 204 No Content; unauthenticated gets 401 `UNAUTHENTICATED` |
+| `GET` | `/api/v1/auth/me` | Authenticated (JWT session cookie) | Returns current user profile; unauthenticated gets 401 `UNAUTHENTICATED` |
 
 CSRF protection uses `CookieCsrfTokenRepository` and is enabled for state-changing
 requests; clients must obtain a token from `/api/v1/auth/csrf` (cookie `XSRF-TOKEN` or
 the `csrfToken` response field) and send it in the `X-XSRF-TOKEN` header (see
 `frontend/src/auth.ts`). Missing/invalid CSRF tokens return 403 `CSRF_FAILED`; missing
-authentication on protected endpoints returns 401 `AUTHENTICATION_REQUIRED`. Error
+authentication on protected endpoints returns 401 `UNAUTHENTICATED`. Error
 responses use the envelope `{ "error": { "code", "message", "request_id", ... } }`.
 
 ### Unknown JSON fields (HTTP 400)
@@ -314,17 +314,15 @@ shown by `LoginPage` and `RegisterPage`; existing error handling and styling are
 - Never commit directly to `main`. Current authentication and security hardening work
   lives on `feature/auth-register-jwt` (PR #3 targeting `main`).
 
-### Verified deviations from TDD v1.3 (DRAFT, not approved)
+### TDD v1.3 alignment
 
-These are intentional implementation choices verified against the current code. Security
-behavior has **not** been changed to match the draft TDD; each item requires explicit team
-decision before any alignment change:
+The current implementation matches TDD v1.3 on these points:
 
-| Area | Implementation | TDD v1.3 | Decision required |
-| --- | --- | --- | --- |
-| Unauthenticated error code | `401 AUTHENTICATION_REQUIRED` (`SecurityConfig` authentication entry point) | §5.2 lists `401 UNAUTHENTICATED` | Keep `AUTHENTICATION_REQUIRED` or rename to `UNAUTHENTICATED` (client-visible code) |
-| JWT lifetime | `JWT_EXPIRATION_MS` default `3600000` (1 hour), env-configurable (`application.yml`) | §5.2 and §18 state a 2-hour access token (AUTH-02, PROPOSED) | Confirm 1h default or raise to 2h; shorter lifetime is not a weakening |
-| Logout authentication | `/api/v1/auth/logout` is `permitAll`, clears the JWT cookie and returns 204 (`SecurityConfig`) | §7.1 lists logout as `session` with `401` | Confirm stateless `permitAll` logout or require a valid session |
+| Area | Implementation | TDD v1.3 |
+| --- | --- | --- |
+| Unauthenticated error code | `401 UNAUTHENTICATED` (`SecurityConfig` authentication entry point) | §5.2 lists `401 UNAUTHENTICATED` |
+| JWT lifetime | `JWT_EXPIRATION_MS` default `7200000` (2 hours), env-configurable (`application.yml`) | §5.2 and §18 state a 2-hour access token (AUTH-02) |
+| Logout authentication | `/api/v1/auth/logout` requires a valid JWT session and CSRF token, clears the cookie and returns 204; unauthenticated gets `401 UNAUTHENTICATED` | §7.1 lists logout as `session` with `401` |
 
 The error envelope shape (`{"error":{"code","message","request_id",...}}`) follows TDD §14.2,
 and the 10-minute failed-attempt window follows the approved BRD FR-002 and TDD §5.1 as

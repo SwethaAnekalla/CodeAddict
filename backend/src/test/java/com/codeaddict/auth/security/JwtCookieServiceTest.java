@@ -15,7 +15,7 @@ class JwtCookieServiceTest {
                                           boolean clear) {
         JwtProperties jwtProperties = new JwtProperties();
         jwtProperties.setSecret("test-secret-key-at-least-32-chars-long");
-        jwtProperties.setExpirationMs(3600000L);
+        jwtProperties.setExpirationMs(7200000L);
         CookieProperties cookieProperties = new CookieProperties();
         cookieProperties.setSecure(configSecure);
         cookieProperties.setSameSite("Lax");
@@ -37,7 +37,23 @@ class JwtCookieServiceTest {
         String cookie = setCookieHeader(false, true, false);
 
         assertThat(cookie).startsWith("codeaddict_token=header.payload.signature;");
-        assertThat(cookie).contains("Path=/", "Max-Age=3600", "Secure", "HttpOnly", "SameSite=Lax");
+        assertThat(cookie).contains("Path=/", "Max-Age=7200", "Secure", "HttpOnly", "SameSite=Lax");
+    }
+
+    @Test
+    void cookieLifetimeMatchesJwtExpirationConfiguration() {
+        JwtProperties jwtProperties = new JwtProperties();
+        jwtProperties.setSecret("test-secret-key-at-least-32-chars-long");
+        CookieProperties cookieProperties = new CookieProperties();
+        JwtCookieService service = new JwtCookieService(jwtProperties, cookieProperties);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        service.setCookie(request, response, "header.payload.signature");
+
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE))
+                .contains("Max-Age=" + jwtProperties.getExpirationMs() / 1000);
+        assertThat(jwtProperties.getExpirationMs()).isEqualTo(7200000L);
     }
 
     @Test
