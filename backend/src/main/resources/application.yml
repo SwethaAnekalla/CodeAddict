@@ -19,6 +19,12 @@ spring:
     locations: classpath:db/migration
   jackson:
     time-zone: UTC
+    deserialization:
+      fail-on-unknown-properties: true
+
+logging:
+  pattern:
+    level: "%5p [request_id=%X{request_id}]"
 
 management:
   endpoints:
@@ -30,3 +36,24 @@ admin:
   email: ${ADMIN_EMAIL:}
   password: ${ADMIN_PASSWORD:}
   name: ${ADMIN_NAME:}
+
+jwt:
+  secret: ${JWT_SECRET:}
+  expiration-ms: ${JWT_EXPIRATION_MS:7200000}
+
+app:
+  cookie:
+    secure: ${COOKIE_SECURE:false}
+    same-site: Lax
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
+  lockout:
+    max-attempts: ${LOCKOUT_MAX_ATTEMPTS:5}
+    window: ${LOCKOUT_WINDOW:10m}
+    duration: ${LOCKOUT_DURATION:15m}
+  rate-limit:
+    login-max-requests: ${LOGIN_RATE_LIMIT_MAX_REQUESTS:20}
+    login-window: ${LOGIN_RATE_LIMIT_WINDOW:1m}
+    register-max-requests: ${REGISTER_RATE_LIMIT_MAX_REQUESTS:5}
+    register-window: ${REGISTER_RATE_LIMIT_WINDOW:1h}
+    trusted-proxies: ${TRUSTED_PROXIES:}

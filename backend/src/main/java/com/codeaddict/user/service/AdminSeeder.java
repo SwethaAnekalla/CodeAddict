@@ -80,7 +80,7 @@ public class AdminSeeder implements ApplicationRunner {
         acquireSeedLock();
 
         if (userRepository.existsByEmail(email)) {
-            LOG.warn("Admin seed skipped: an account with email {} already exists.", email);
+            LOG.warn("Admin seed skipped: an admin account already exists.");
             return AdminSeedOutcome.SKIPPED_DUPLICATE;
         }
         if (userRepository.countByRole(UserRole.ADMIN) >= MAX_ADMINS) {
@@ -102,7 +102,7 @@ public class AdminSeeder implements ApplicationRunner {
         admin.setCreatedAt(now);
         admin.setUpdatedAt(now);
         userRepository.save(admin);
-        LOG.info("Seeded admin account for {}.", email);
+        LOG.info("Seeded admin account.");
         return AdminSeedOutcome.SEEDED;
     }
 
